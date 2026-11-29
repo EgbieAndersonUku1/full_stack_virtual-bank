@@ -1,6 +1,6 @@
 import uuid
 import traceback
-from unittest.mock import patch
+from unittest.mock import patch, call
 from django.test import TestCase
 from cryptography.fernet import Fernet, InvalidToken
 from django.test import override_settings
@@ -8,6 +8,8 @@ from django.utils import timezone
 from io import StringIO
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import OperationalError
+from django.db.models import QuerySet
 
 from email_outbox.management.commands.rotate_email_outbox_keys import Command
 from email_outbox.models import EmailOutboxSupersededReason, EmailOutboxType, Status
@@ -1017,3 +1019,172 @@ class EmailOutboxKeyRotationCommandTests(TestCase):
                 "Invalid email outbox Fernet key configuration.",
             ):
                 call_command("rotate_email_outbox_keys")
+
+    def test_rotate_record_skips_missing_record(self):
+        """
+        Ensure that a missing outbox record is skipped
+        without raising an exception.
+        """
+        primary_key = Encryption.generate_key()
+        record_id = uuid.uuid4()
+
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=record_id).exists()
+        )
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            ):
+            result = Command().rotate_record(record_id)
+
+            self.assertFalse(result)
+
+    def test_command_continues_rotation_after_missing_record(self):
+        """
+        Ensure that a missing record does not interrupt
+        the rotation of other eligible outbox records.
+        """
+        old_key     = Encryption.generate_key()
+        primary_key = Encryption.generate_key()
+
+        original_payload = {
+            "recipient": "test@example.com",
+            "subject": "Test notification",
+        }
+
+        records = []
+
+        for _ in range(2):
+            encrypted_payload = Encryption(old_key).encrypt(
+                original_payload
+            )
+
+            record = EmailOutbox.objects.create(
+                email_type=EmailOutboxType.NOTIFICATION,
+                payload=encrypted_payload,
+                status=Status.PENDING,
+                scheduled_at=timezone.now(),
+            )
+
+            records.append(record)
+
+        original_tokens = [record.payload for record in records]
+        missing_record_id = uuid.uuid4()
+
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=missing_record_id).exists()
+        )
+
+        record_ids = [
+            records[0].pk,
+            missing_record_id,
+            records[1].pk,
+        ]
+
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key],
+        ):
+            with patch.object(
+                Command,
+                "get_record_batches",
+                return_value=[record_ids],
+            ):
+                call_command(
+                    "rotate_email_outbox_keys",
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+
+        self.assertIn(
+            "Successfully rotated 2 email outbox payload(s).",
+            stdout.getvalue(),
+        )
+
+        self.assertEqual(stderr.getvalue(), "")
+
+        for record, original_token in zip(records, original_tokens):
+            record.refresh_from_db()
+
+            self.assertNotEqual(record.payload, original_token)
+
+            decrypted_payload = Encryption(primary_key).decrypt(
+                record.payload,
+                to_json=True,
+            )
+
+            self.assertEqual(decrypted_payload, original_payload)
+
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=missing_record_id).exists()
+        )
+
+        self.assertEqual(EmailOutbox.objects.count(), 2)
+
+    def test_rotate_record_propagates_operational_error(self):
+        """
+        Ensure that a database retrieval failure propagates
+        rather than being treated as a legitimate skip.
+        """
+        primary_key = Encryption.generate_key()
+        record_id = uuid.uuid4()
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+            with patch.object(
+                QuerySet,
+                "get",
+                side_effect=OperationalError(
+                    "Simulated database failure."
+                ),
+            ) as mocked_get:
+                with self.assertRaises(OperationalError):
+                    Command().rotate_record(record_id)
+
+                mocked_get.assert_called_once_with(pk=record_id)
+
+    def test_command_stops_on_operational_error(self):
+        """
+        Ensure that an operational database failure terminates
+        the command without processing subsequent records.
+        """
+        primary_key = Encryption.generate_key()
+        record_ids  = [uuid.uuid4() for _ in range(3)]
+
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with override_settings(EMAIL_OUTBOX_FERNET_KEY=primary_key, EMAIL_OUTBOX_OLD_FERNET_KEYS=[]):
+
+            with patch.object(EmailOutbox.objects, "exclude") as mocked_exclude:
+
+                mocked_exclude.return_value.count.return_value = 3
+
+                with patch.object(Command, "get_record_batches", return_value=[record_ids]):
+
+                    with patch.object(Command, "rotate_record",
+                        side_effect=[True, OperationalError("Simulated database failure."), True],
+                    ) as mocked_rotate:
+
+                        with self.assertRaises(OperationalError):
+                            call_command(
+                                "rotate_email_outbox_keys",
+                                stdout=stdout,
+                                stderr=stderr,
+                            )
+
+                        self.assertEqual(
+                            mocked_rotate.call_args_list,
+                            [
+                                call(record_ids[0]),
+                                call(record_ids[1]),
+                            ],
+                        )
+
+        self.assertNotIn("Successfully rotated", stdout.getvalue())

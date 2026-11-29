@@ -127,11 +127,15 @@ class Command(BaseCommand):
     def rotate_record(self, record_id):
         self.validate_fernet_configuration()
         with transaction.atomic():
-            record = (
-                EmailOutbox.objects
-                .select_for_update()
-                .get(pk=record_id)
-            )
+
+            try:
+                record = (
+                    EmailOutbox.objects
+                    .select_for_update()
+                    .get(pk=record_id)
+                )
+            except EmailOutbox.DoesNotExist:
+                return False
 
             if not record.payload:
                 return False

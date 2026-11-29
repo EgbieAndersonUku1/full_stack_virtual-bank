@@ -43,6 +43,7 @@ The system is designed to simulate banking-style infrastructure and operational 
 - [Email Outbox Fernet Key Rotation (Phase 4)](#email-outbox-fernet-key-rotation-phase-4)
   - [Batch Rotation and Transaction Safety](#batch-key-rotation)
   - [Primary-Key Detection and Safe Retries](#primary-key-detection)
+  - [Operational Failure Handling](#operational-failure-handling)
   - [Environment-Based Previous-Key Configuration](#environment-based-previous-key-configuration)
   - [Interrupted Rotation Recovery and Idempotency](#interrupted-rotation-recovery-and-idempotency)
   - [Bounded Failure Reporting](#bounded-failure-reporting)
@@ -366,10 +367,11 @@ The codec centralises key-chain validation and encrypted payload validation. `is
 The `rotate_record()` method communicates whether a database rotation was performed through its return value.
 
 - `True`: The encrypted payload was successfully rotated and updated.
-- `False`: No rotation or database update was required.
-- Exception (`InvalidToken`): The record could not be safely rotated.
+- `False`: No rotation was performed because the record no longer exists, the payload is empty, or the payload is already encrypted with the primary key.
+- Exception (`InvalidToken`): The record could not be safely rotated because cryptographic processing failed.
+- Exception (`OperationalError`): A database operation failed. The exception propagates rather than being treated as a legitimate skip condition.
 
-Only successfully rotated records contribute to the command's rotation count.
+Only successfully rotated records contribute to the command's rotation count. Operational database failures must not be misclassified as normal skip conditions.
 
 ### Transaction Management and Partial Failures
 
@@ -385,6 +387,40 @@ If a record fails decryption (`InvalidToken`):
 - **Fail-fast mode (`--fail-fast` enabled):** Execution halts immediately and raises a `CommandError` identifying the failing record, leaving subsequent records unprocessed.
 
 The current automated tests verify this behaviour within Django's test transaction. Further transaction-level testing is required to independently verify committed progress across database connections.
+
+### Operational Failure Handling
+
+The rotation command distinguishes legitimate skip conditions, cryptographic failures and operational database failures.
+
+#### Missing Records
+
+A record may be deleted after its identifier has been retrieved during batch pagination but before the command attempts to retrieve and lock the record.
+
+The `rotate_record()` method catches `EmailOutbox.DoesNotExist` within the record retrieval boundary and returns `False`.
+
+This ensures that:
+
+- Missing records do not interrupt the rotation of other eligible records.
+- Missing records do not contribute to the successful rotation count.
+- Missing records are not recreated.
+- Transaction boundaries and row-level locking remain unchanged.
+
+#### Database Operational Failures
+
+Database `OperationalError` exceptions are deliberately allowed to propagate rather than being converted into legitimate skip conditions.
+
+When an operational database failure occurs during record processing:
+
+- The command terminates immediately.
+- Subsequent records are not processed.
+- The normal successful rotation summary is not emitted.
+- The operational failure remains distinguishable from cryptographic failures and legitimate skip conditions.
+
+This behaviour applies independently of the `--fail-fast` option, which controls `InvalidToken` failure handling.
+
+After the underlying operational issue has been resolved, the command is designed to support safe re-execution through primary-key detection, provided the required encryption keys remain configured.
+
+Automated regression tests verify missing-record handling, processing continuity, simulated operational exception propagation and command-level termination. Actual database outage recovery and independent transaction durability remain unverified.
 
 ### Interrupted Rotation Recovery and Idempotency
 
@@ -468,7 +504,7 @@ Successful dry-run execution confirms that the configured Fernet keys pass confi
 
 ### Testing
 
-The key rotation management command currently has 27 passing automated tests.
+The key rotation management command currently has 31 passing automated tests.
 
 Test coverage includes:
 
@@ -496,6 +532,10 @@ Test coverage includes:
 - Structural verification of missing key exception chain suppression.
 - Behavioural verification that simulated sensitive invalid configuration details are excluded from standard formatted tracebacks.
 - Behavioural verification that simulated sensitive missing key details are excluded from standard formatted tracebacks.
+- Missing-record handling without raising an exception or performing a rotation.
+- Command-level processing continuity after encountering a missing record, including payload integrity, accurate rotation counting and prevention of unintended record creation.
+- Method-level propagation of simulated database `OperationalError` exceptions without misclassifying them as legitimate skip conditions.
+- Command-level termination following a simulated operational database failure, including exact invocation order, prevention of subsequent record processing and absence of a misleading success summary.
 
 | Failed records | Individual error logs | Retained IDs | Suppression warnings | Truncation notice |
 |---:|---:|---:|---:|---|
@@ -509,7 +549,7 @@ Run the management command test suite:
 
 `python manage.py test email_outbox.tests.test_rotate_email_outbox_keys`
 
-**Current Result: 27 tests passing.**
+**Current Result: 31 tests passing.**
 
 #### Configuration Parsing Tests
 
@@ -522,15 +562,17 @@ python manage.py test email_outbox utils.tests.test_configuration
 
 | Test Suite | Passing Tests |
 |---|---:|
-| Key rotation management command (subset) | 27 |
+| Key rotation management command (subset) | 31 |
 | Other email outbox tests | 94 |
-| Email outbox subtotal | 121 |
+| Email outbox subtotal | 125 |
 | Configuration parser | 7 |
-| **Combined total** | **128** |
+| **Combined total** | **132** |
 
 ### Current Limitations
 
-- Configuration preflight validation, safe exception translation and bounded `InvalidToken` failure reporting are implemented and regression-tested. Broader operational failure handling remains outstanding.
+- Configuration preflight validation, safe exception translation and bounded `InvalidToken` failure reporting are implemented and regression-tested.
+- Missing-record handling, processing continuity, operational exception propagation and command-level termination are implemented or preserved and regression-tested.
+- Operational failure regression tests use simulated database exceptions. Recovery from an actual PostgreSQL outage has not been verified.
 - Preflight assumes stable Fernet configuration throughout execution. Configuration failures raised during subsequent record-level validation are not covered by the preflight exception translation boundary.
 - Traceback confidentiality tests cover standard formatted tracebacks with simulated sensitive details, not all logging, debugging or monitoring mechanisms.
 - Repeated configuration validation is retained deliberately; its performance cost has not been profiled.
