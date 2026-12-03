@@ -1,14 +1,14 @@
 import uuid
 import traceback
 from unittest.mock import patch, call
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from cryptography.fernet import Fernet, InvalidToken
 from django.test import override_settings
 from django.utils import timezone
 from io import StringIO
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import OperationalError
+from django.db import OperationalError, connection
 from django.db.models import QuerySet
 
 from email_outbox.management.commands.rotate_email_outbox_keys import Command
@@ -1188,3 +1188,142 @@ class EmailOutboxKeyRotationCommandTests(TestCase):
                         )
 
         self.assertNotIn("Successfully rotated", stdout.getvalue())
+
+
+class EmailOutboxKeyRotationTransactionTests(TransactionTestCase):
+    """
+    Tests for independently verifying transaction commitment
+    and preservation of committed progress during email outbox
+    key rotation failures.
+    """
+
+    def test_fail_fast_preserves_committed_rotation(self):
+        """
+        Verify that a successful rotation remains committed
+        and independently visible after a subsequent
+        InvalidToken failure terminates the command.
+        """
+
+        old_key = Encryption.generate_key()
+        primary_key = Encryption.generate_key()
+        unrelated_key = Encryption.generate_key()
+
+        original_payload = {
+            "recipient": "test@example.com",
+            "subject": "Transaction durability test",
+        }
+
+        record_a_id = uuid.UUID(int=1)
+        record_b_id = uuid.UUID(int=2)
+        record_c_id = uuid.UUID(int=3)
+
+        original_token_a = Encryption(old_key).encrypt(original_payload)
+        original_token_b = Encryption(unrelated_key).encrypt(original_payload)
+        original_token_c = Encryption(old_key).encrypt(original_payload)
+
+        record_a = EmailOutbox.objects.create(
+            pk=record_a_id,
+            email_type=EmailOutboxType.NOTIFICATION,
+            payload=original_token_a,
+            status=Status.PENDING,
+            scheduled_at=timezone.now(),
+        )
+
+        record_b = EmailOutbox.objects.create(
+            pk=record_b_id,
+            email_type=EmailOutboxType.NOTIFICATION,
+            payload=original_token_b,
+            status=Status.PENDING,
+            scheduled_at=timezone.now(),
+        )
+
+        record_c = EmailOutbox.objects.create(
+            pk=record_c_id,
+            email_type=EmailOutboxType.NOTIFICATION,
+            payload=original_token_c,
+            status=Status.PENDING,
+            scheduled_at=timezone.now(),
+        )
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key],
+        ):
+            with self.assertRaisesMessage(
+                CommandError,
+                f"Aborted: Failed to rotate EmailOutbox pk={record_b_id} due to InvalidToken.",
+            ):
+                call_command(
+                    "rotate_email_outbox_keys",
+                    fail_fast=True,
+                    batch_size=1,
+                    stdout=StringIO(),
+                    stderr=StringIO(),
+                )
+
+        observer_connection = connection.copy()
+
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()") # returns the process identifier of the server backend handling the current database session.
+                original_backend_pid = cursor.fetchone()[0]
+
+            with observer_connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                observer_backend_pid = cursor.fetchone()[0]
+
+            self.assertNotEqual(original_backend_pid, observer_backend_pid)
+
+            table_name = observer_connection.ops.quote_name(
+                EmailOutbox._meta.db_table
+            )
+
+            pk_column = observer_connection.ops.quote_name(
+                EmailOutbox._meta.pk.column
+            )
+
+            payload_column = observer_connection.ops.quote_name(
+                EmailOutbox._meta.get_field("payload").column
+            )
+
+            with observer_connection.cursor() as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT {pk_column}, {payload_column}
+                    FROM {table_name}
+                    WHERE {pk_column} IN (%s, %s, %s)
+                    """,
+                    [record_a_id, record_b_id, record_c_id],
+                )
+
+                observed_payloads = dict(cursor.fetchall())
+
+            self.assertEqual(
+                set(observed_payloads.keys()),
+                {record_a_id, record_b_id, record_c_id},
+            )
+
+            self.assertNotEqual(
+                observed_payloads[record_a_id],
+                original_token_a,
+            )
+
+            decrypted_payload_a = Encryption(primary_key).decrypt(
+                observed_payloads[record_a_id],
+                to_json=True,
+            )
+
+            self.assertEqual(decrypted_payload_a, original_payload)
+
+            self.assertEqual(
+                observed_payloads[record_b_id],
+                original_token_b,
+            )
+
+            self.assertEqual(
+                observed_payloads[record_c_id],
+                original_token_c,
+            )
+
+        finally:
+            observer_connection.close()

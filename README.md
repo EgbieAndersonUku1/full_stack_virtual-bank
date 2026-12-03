@@ -386,7 +386,20 @@ If a record fails decryption (`InvalidToken`):
 - **Default mode (`--fail-fast` omitted):** The error is logged to `stderr`, remaining records continue processing, and a summary `CommandError` is raised at the end of the run.
 - **Fail-fast mode (`--fail-fast` enabled):** Execution halts immediately and raises a `CommandError` identifying the failing record, leaving subsequent records unprocessed.
 
-The current automated tests verify this behaviour within Django's test transaction. Further transaction-level testing is required to independently verify committed progress across database connections.
+Automated regression tests verify partial failure behaviour within Django's test transaction.
+
+A dedicated `TransactionTestCase` additionally verifies committed progress through an independent PostgreSQL connection following a fail-fast cryptographic failure.
+
+The independent transaction test verifies that:
+
+- The original and observer database connections use distinct PostgreSQL backend process identifiers.
+- An earlier successfully rotated payload remains committed and independently visible after a subsequent `InvalidToken` failure.
+- The rotated payload can be decrypted using only the new primary key, with its original plaintext preserved.
+- The failing record retains its exact original encrypted token.
+- The subsequent record retains its exact original encrypted token.
+- All three database records remain present.
+
+This establishes independent committed-state visibility under the tested fail-fast scenario. It does not establish durability following a database crash, recovery from an actual database outage or safety under concurrent writers.
 
 ### Operational Failure Handling
 
@@ -420,7 +433,9 @@ This behaviour applies independently of the `--fail-fast` option, which controls
 
 After the underlying operational issue has been resolved, the command is designed to support safe re-execution through primary-key detection, provided the required encryption keys remain configured.
 
-Automated regression tests verify missing-record handling, processing continuity, simulated operational exception propagation and command-level termination. Actual database outage recovery and independent transaction durability remain unverified.
+Automated regression tests verify missing-record handling, processing continuity, simulated operational exception propagation and command-level termination.
+
+Independent committed-state visibility has been verified following a fail-fast cryptographic failure. Preservation of committed progress following an actual operational database failure and recovery from a PostgreSQL outage remain unverified.
 
 ### Interrupted Rotation Recovery and Idempotency
 
@@ -504,7 +519,7 @@ Successful dry-run execution confirms that the configured Fernet keys pass confi
 
 ### Testing
 
-The key rotation management command currently has 31 passing automated tests.
+The key rotation management command currently has 32 passing automated tests.
 
 Test coverage includes:
 
@@ -536,6 +551,7 @@ Test coverage includes:
 - Command-level processing continuity after encountering a missing record, including payload integrity, accurate rotation counting and prevention of unintended record creation.
 - Method-level propagation of simulated database `OperationalError` exceptions without misclassifying them as legitimate skip conditions.
 - Command-level termination following a simulated operational database failure, including exact invocation order, prevention of subsequent record processing and absence of a misleading success summary.
+- Independent transaction verification using `TransactionTestCase` and a separate PostgreSQL connection, confirming preservation of committed progress following a fail-fast cryptographic failure, primary-key decryption, plaintext integrity and exact encrypted token preservation for failing and subsequent records.
 
 | Failed records | Individual error logs | Retained IDs | Suppression warnings | Truncation notice |
 |---:|---:|---:|---:|---|
@@ -549,7 +565,7 @@ Run the management command test suite:
 
 `python manage.py test email_outbox.tests.test_rotate_email_outbox_keys`
 
-**Current Result: 31 tests passing.**
+**Current Result: 32 tests passing.**
 
 #### Configuration Parsing Tests
 
@@ -562,11 +578,11 @@ python manage.py test email_outbox utils.tests.test_configuration
 
 | Test Suite | Passing Tests |
 |---|---:|
-| Key rotation management command (subset) | 31 |
+| Key rotation management command (subset) | 32 |
 | Other email outbox tests | 94 |
-| Email outbox subtotal | 125 |
+| Email outbox subtotal | 126 |
 | Configuration parser | 7 |
-| **Combined total** | **132** |
+| **Combined total** | **133** |
 
 ### Current Limitations
 
@@ -576,7 +592,8 @@ python manage.py test email_outbox utils.tests.test_configuration
 - Preflight assumes stable Fernet configuration throughout execution. Configuration failures raised during subsequent record-level validation are not covered by the preflight exception translation boundary.
 - Traceback confidentiality tests cover standard formatted tracebacks with simulated sensitive details, not all logging, debugging or monitoring mechanisms.
 - Repeated configuration validation is retained deliberately; its performance cost has not been profiled.
-- Production transaction and concurrency safeguards require additional verification, including independent transaction durability testing.
+- Independent committed-state visibility following a fail-fast cryptographic failure has been verified using `TransactionTestCase` and a separate PostgreSQL connection.
+- Crash durability, preservation of committed progress following actual operational database failures and concurrent-writer safety remain unverified.
 - All writers must use the new primary key before the rotation sweep; keyset pagination is not a snapshot.
 - Verify that no relevant payload requires a previous key before retiring it.
 - A documented operational key rotation procedure remains outstanding.
