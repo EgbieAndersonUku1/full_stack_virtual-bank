@@ -399,7 +399,7 @@ The independent transaction test verifies that:
 - The subsequent record retains its exact original encrypted token.
 - All three database records remain present.
 
-This establishes independent committed-state visibility under the tested fail-fast scenario. It does not establish durability following a database crash, recovery from an actual database outage or safety under concurrent writers.
+This establishes independent committed-state visibility under the tested fail-fast scenario. It does not establish durability following a database crash or recovery from an actual database outage. Concurrent rotation behaviour is verified separately under the Essential Concurrency Safeguards section.
 
 ### Operational Failure Handling
 
@@ -441,7 +441,59 @@ Independent committed-state visibility has been verified following a fail-fast c
 
 Automated regression tests verify recovery from an interrupted rotation. After a failed record is made decryptable by restoring the required key configuration, a subsequent execution rotates the remaining payload while preserving the exact token of an already-rotated record. A further execution reports zero rotations and leaves both tokens unchanged.
 
-This demonstrates command idempotency under the tested conditions. It does not establish production transaction durability or safety under concurrent writers.
+This demonstrates sequential command idempotency under the tested recovery conditions. Concurrent rotation idempotency is verified separately under the Essential Concurrency Safeguards section. These tests do not establish crash durability or general safety under all concurrent writers.
+
+### Essential Concurrency Safeguards
+
+The key rotation command uses pessimistic row-level locking through `select_for_update()` within an atomic transaction.
+
+Candidate eligibility is re-evaluated after the record has been retrieved and locked. Only the encrypted payload is updated during successful rotation, preventing unnecessary modifications to unrelated fields.
+
+#### Competing Rotation Operations
+
+A dedicated `TransactionTestCase` verifies concurrent rotation of the same email outbox record using independent PostgreSQL database sessions.
+
+The test verifies that:
+
+- The first rotation successfully re-encrypts the payload using the primary key.
+- Both rotation operations use distinct PostgreSQL backend process identifiers.
+- Genuine database lock contention is observed using `pg_blocking_pids()`.
+- The competing rotation waits while the first transaction holds the row lock.
+- After the first transaction commits, the competing rotation recognises that the payload is already encrypted with the primary key and returns `False`.
+- The exact encrypted token produced by the first rotation remains unchanged.
+- The final payload can be decrypted using only the primary key.
+- The original plaintext remains intact.
+
+Bounded polling, database session timeouts and explicit connection cleanup are used to coordinate the test and reduce the risk of indefinite waiting.
+
+This establishes concurrent rotation idempotency and exact ciphertext preservation under the tested conditions.
+
+#### Stale Candidate Eligibility
+
+A separate regression test verifies that candidate eligibility can change between candidate discovery and record processing.
+
+The test creates an eligible `PENDING` record, discovers its identifier through the production batch pagination method, and subsequently simulates a valid cancellation by transitioning the record to `SUPERSEDED` and clearing its encrypted payload.
+
+The test verifies that:
+
+- The previously discovered candidate is skipped.
+- The rotation method returns `False`.
+- The cleared payload is not restored.
+- The `SUPERSEDED` status remains unchanged.
+- The original supersession timestamp and cancellation reason are preserved.
+- No unintended successor record is associated with the cancelled record.
+
+This test uses a deterministic sequential lifecycle transition rather than simultaneous database transactions.
+
+#### Concurrency Verification Boundaries
+
+These regression tests establish competing rotation safety and stale candidate handling under their respective tested conditions.
+
+General concurrent-writer safety is not yet established. Email outbox workers have not yet been implemented.
+
+Future write paths must follow appropriate locking protocols, avoid stale writes and restrict database updates to their intended fields.
+
+All payload-producing writers must use the new primary encryption key before an operational rotation sweep begins.
 
 ### Bounded Failure Reporting
 
@@ -552,6 +604,8 @@ Test coverage includes:
 - Method-level propagation of simulated database `OperationalError` exceptions without misclassifying them as legitimate skip conditions.
 - Command-level termination following a simulated operational database failure, including exact invocation order, prevention of subsequent record processing and absence of a misleading success summary.
 - Independent transaction verification using `TransactionTestCase` and a separate PostgreSQL connection, confirming preservation of committed progress following a fail-fast cryptographic failure, primary-key decryption, plaintext integrity and exact encrypted token preservation for failing and subsequent records.
+- Concurrent rotation verification using `TransactionTestCase` and independent PostgreSQL database sessions, confirming genuine row-lock contention, concurrent rotation idempotency, exact ciphertext preservation, primary-key decryptability and plaintext integrity.
+- Stale candidate eligibility verification through a deterministic lifecycle transition after candidate discovery, confirming that cancelled records are skipped without restoring cleared payloads or modifying supersession metadata.
 
 | Failed records | Individual error logs | Retained IDs | Suppression warnings | Truncation notice |
 |---:|---:|---:|---:|---|
@@ -565,7 +619,7 @@ Run the management command test suite:
 
 `python manage.py test email_outbox.tests.test_rotate_email_outbox_keys`
 
-**Current Result: 32 tests passing.**
+**Current Result: 34 tests passing.**
 
 #### Configuration Parsing Tests
 
@@ -578,11 +632,11 @@ python manage.py test email_outbox utils.tests.test_configuration
 
 | Test Suite | Passing Tests |
 |---|---:|
-| Key rotation management command (subset) | 32 |
+| Key rotation management command (subset) | 34 |
 | Other email outbox tests | 94 |
-| Email outbox subtotal | 126 |
+| Email outbox subtotal | 128 |
 | Configuration parser | 7 |
-| **Combined total** | **133** |
+| **Combined total** | **135** |
 
 ### Current Limitations
 
@@ -593,7 +647,9 @@ python manage.py test email_outbox utils.tests.test_configuration
 - Traceback confidentiality tests cover standard formatted tracebacks with simulated sensitive details, not all logging, debugging or monitoring mechanisms.
 - Repeated configuration validation is retained deliberately; its performance cost has not been profiled.
 - Independent committed-state visibility following a fail-fast cryptographic failure has been verified using `TransactionTestCase` and a separate PostgreSQL connection.
-- Crash durability, preservation of committed progress following actual operational database failures and concurrent-writer safety remain unverified.
+- Concurrent rotation idempotency and exact ciphertext preservation have been verified using independent PostgreSQL sessions with observed row-lock contention.
+- Stale candidate eligibility revalidation and cancellation state preservation have been verified through a deterministic lifecycle transition after candidate discovery.
+- Crash durability, preservation of committed progress following actual operational database failures and general concurrent-writer safety remain unverified. Future email outbox worker write paths will require dedicated concurrency verification.
 - All writers must use the new primary key before the rotation sweep; keyset pagination is not a snapshot.
 - Verify that no relevant payload requires a previous key before retiring it.
 - A documented operational key rotation procedure remains outstanding.

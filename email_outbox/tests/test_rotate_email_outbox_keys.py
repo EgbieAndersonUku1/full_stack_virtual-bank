@@ -1,5 +1,8 @@
 import uuid
 import traceback
+import time
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from unittest.mock import patch, call
 from django.test import TestCase, TransactionTestCase
 from cryptography.fernet import Fernet, InvalidToken
@@ -8,7 +11,7 @@ from django.utils import timezone
 from io import StringIO
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import OperationalError, connection
+from django.db import OperationalError, connection, transaction
 from django.db.models import QuerySet
 
 from email_outbox.management.commands.rotate_email_outbox_keys import Command
@@ -109,6 +112,74 @@ class EmailOutboxKeyRotationCommandTests(TestCase):
         self.assertEqual(email.payload, "")
         self.assertEqual(email.status, Status.SUPERSEDED)
         self.assertEqual(email.updated_at, original_updated_at)
+
+    def test_rotate_record_skips_candidate_superseded_after_discovery(self):
+        """
+        Verify that a previously eligible rotation candidate
+        is skipped when its payload is cleared through a valid
+        supersession transition after candidate discovery.
+        """
+
+        old_key     = Encryption.generate_key()
+        primary_key = Encryption.generate_key()
+
+        original_payload = {
+            "recipient": "test@example.com",
+            "subject": "Stale rotation candidate test",
+        }
+
+        original_token = Encryption(old_key).encrypt(original_payload)
+
+        record = EmailOutbox.objects.create(
+            email_type=EmailOutboxType.NOTIFICATION,
+            payload=original_token,
+            status=Status.PENDING,
+            scheduled_at=timezone.now(),
+        )
+
+        command = Command()
+
+        candidate_batches = list(
+            command.get_record_batches(batch_size=1)
+        )
+
+        self.assertEqual(
+            candidate_batches,
+            [[record.pk]],
+        )
+
+        candidate_id = candidate_batches[0][0]
+
+        superseded_at = timezone.now()
+        updated_count = EmailOutbox.objects.filter(pk=candidate_id).update(
+            status=Status.SUPERSEDED,
+            payload="",
+            superseded_at=superseded_at,
+            superseded_reason=EmailOutboxSupersededReason.CANCELLED,
+        )
+
+        self.assertEqual(updated_count, 1)
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key],
+        ):
+            result = Command().rotate_record(candidate_id)
+
+        self.assertFalse(result)
+
+        record.refresh_from_db()
+
+        self.assertEqual(record.status, Status.SUPERSEDED)
+        self.assertEqual(record.payload, "")
+        self.assertEqual(record.superseded_at, superseded_at)
+
+        self.assertEqual(
+            record.superseded_reason,
+            EmailOutboxSupersededReason.CANCELLED,
+        )
+
+        self.assertIsNone(record.superseded_by_id)
 
     def test_rotate_record_preserves_payload_when_decryption_fails(self):
 
@@ -1327,3 +1398,125 @@ class EmailOutboxKeyRotationTransactionTests(TransactionTestCase):
 
         finally:
             observer_connection.close()
+
+    def test_concurrent_rotation_preserves_primary_key_token(self):
+        """
+        Verify that competing rotations of the same record
+        experience genuine PostgreSQL lock contention and
+        preserve the exact token produced by the first rotation.
+        """
+
+        old_key     = Encryption.generate_key()
+        primary_key = Encryption.generate_key()
+
+        original_payload = {
+            "recipient": "test@example.com",
+            "subject": "Concurrent rotation test",
+        }
+
+        original_token = Encryption(old_key).encrypt(original_payload)
+
+        record = EmailOutbox.objects.create(
+            email_type=EmailOutboxType.NOTIFICATION,
+            payload=original_token,
+            status=Status.PENDING,
+            scheduled_at=timezone.now(),
+        )
+
+        backend_pid_queue = Queue(maxsize=1)
+
+        def run_competing_rotation():
+            try:
+
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout= '15s'")
+                    cursor.execute("SET statement_timeout = '20s'")
+
+                    cursor.execute('SELECT pg_backend_pid()')
+                    backend_pid = cursor.fetchone()[0]
+
+                backend_pid_queue.put(backend_pid)
+                return Command().rotate_record(record.pk)
+
+            finally:
+                connection.close()
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key]
+        ):
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with transaction.atomic():
+
+                    result_a = Command().rotate_record(record.pk)
+
+                    self.assertTrue(result_a)
+
+                    record.refresh_from_db()
+                    rotated_token_a = record.payload
+
+                    self.assertNotEqual(
+                        rotated_token_a,
+                        original_token
+                    )
+
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_backend_pid()")
+                        backend_pid_a = cursor.fetchone()[0]
+
+                    rotation_b_future = executor.submit(
+                        run_competing_rotation
+                    )
+
+                    backend_pid_b = backend_pid_queue.get(timeout=5)
+
+                    self.assertNotEqual(
+                        backend_pid_a,
+                        backend_pid_b
+                    )
+
+                    deadline = time.monotonic() + 5
+                    contention_observed = False
+
+                    while time.monotonic() < deadline:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT pg_blocking_pids(%s)",
+                                [backend_pid_b],
+                            )
+
+                            blocking_pids = cursor.fetchone()[0]
+
+                        if backend_pid_a in blocking_pids:
+                            contention_observed = True
+                            break
+
+                        time.sleep(0.1)
+
+                    self.assertTrue(
+                        contention_observed,
+                        "Rotation B was not observed waiting "
+                        "for Transaction A's lock.",
+                    )
+
+                result_b = rotation_b_future.result(timeout=5)
+                self.assertFalse(result_b)
+
+                record.refresh_from_db()
+
+                self.assertEqual(
+                    record.payload,
+                    rotated_token_a,
+                    "Rotation B modified the encrypted token "
+                    "produced by Rotation A.",
+                )
+
+                decrypted_payload = Encryption(
+                    encryption_key=primary_key
+                ).decrypt(record.payload, to_json=True)
+
+                self.assertEqual(
+                    decrypted_payload,
+                    original_payload,
+                )
