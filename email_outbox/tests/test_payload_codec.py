@@ -9,7 +9,9 @@ from email_outbox.payload_codec import (
     encrypt_payload,
     is_encrypted_with_primary_key,
     rotate_payload,
+    validate_primary_fernet_configuration,
 )
+
 from email_outbox.payload_schema import EmailTypesSchemaName
 from utils.custom_errors import (
     EmailOutBoxPayloadIsNotADictionary,
@@ -426,4 +428,146 @@ class EmailOutboxPayloadCodecTests(TestCase):
 
         self.assertFalse(result)
 
+    def test_is_encrypted_with_primary_key_accepts_non_utf8_plaintext(self):
+        """
+        Verify that primary-key verification succeeds for an
+        authenticated payload containing non-UTF-8 plaintext.
+        """
+        # GIVEN: A valid primary key and non-UTF-8 plaintext.
+        primary_key = Encryption.generate_key()
+        original_bytes = b"\xff\xfe"
+
+        # AND: A valid Fernet token encrypted with the primary key.
+        encrypted_payload = Fernet(
+            primary_key.encode()
+        ).encrypt(original_bytes).decode("utf-8")
+
+        # WHEN: The payload is verified using only the primary key.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+            result = is_encrypted_with_primary_key(encrypted_payload)
+
+        # THEN: Primary-key verification succeeds.
+        self.assertTrue(result)
+
+    def test_is_encrypted_with_primary_key_rejects_missing_primary_key(self):
+        """
+        Verify that primary-key verification raises a configuration
+        error when the primary encryption key is missing.
+        """
+        # GIVEN: A valid encrypted payload.
+        encryption_key = Encryption.generate_key()
+        encrypted_payload = Encryption(encryption_key).encrypt(
+            "Test payload"
+        )
+
+        # AND: A missing primary key with an available old key.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=None,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[encryption_key],
+        ):
+            # WHEN / THEN: Primary-key verification raises
+            # the expected configuration exception.
+            with self.assertRaises(MissingEmailOutboxFernetKey):
+                is_encrypted_with_primary_key(encrypted_payload)
+
+    def test_is_encrypted_with_primary_key_rejects_invalid_primary_key(self):
+        """
+        Verify that primary-key verification raises a configuration
+        error when the primary encryption key is invalid.
+        """
+        # GIVEN: A valid encrypted payload.
+        encryption_key = Encryption.generate_key()
+        encrypted_payload = Encryption(encryption_key).encrypt(
+            "Test payload"
+        )
+
+        # AND: An invalid primary key with an available old key.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY="not-a-valid-fernet-key",
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[encryption_key],
+        ):
+            # WHEN / THEN: Primary-key verification raises
+            # the expected configuration exception.
+            with self.assertRaises(InvalidEmailOutboxFernetKey):
+                is_encrypted_with_primary_key(encrypted_payload)
+
+    def test_is_encrypted_with_primary_key_ignores_invalid_old_keys(self):
+        """
+        Verify that primary-key verification operates independently
+        of invalid old encryption key configuration.
+        """
+        # GIVEN: A valid primary key and encrypted payload.
+        primary_key = Encryption.generate_key()
+        encrypted_payload = Encryption(primary_key).encrypt(
+            "Test payload"
+        )
+
+        # AND: An invalid old encryption key configuration.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=["not-a-valid-fernet-key"],
+        ):
+            # WHEN: The payload is verified using the primary key.
+            result = is_encrypted_with_primary_key(encrypted_payload)
+
+        # THEN: Primary-key verification succeeds.
+        self.assertTrue(result)
+
+    def test_validate_primary_fernet_configuration_ignores_invalid_old_keys(self):
+        """
+        Verify that independent primary-key configuration
+        validation succeeds regardless of invalid old keys.
+        """
+        # GIVEN: A valid primary encryption key.
+        primary_key = Encryption.generate_key()
+
+        # AND: An invalid old encryption key configuration.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=primary_key,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=["not-a-valid-fernet-key"],
+        ):
+            # WHEN: Primary-key configuration is validated.
+            result = validate_primary_fernet_configuration()
+
+        # THEN: Validation completes successfully.
+        self.assertIsNone(result)
+
+    def test_validate_primary_fernet_configuration_rejects_missing_primary_key(self):
+        """
+        Verify that independent primary-key configuration
+        validation rejects a missing primary encryption key.
+        """
+        # GIVEN: A valid old encryption key.
+        old_key = Encryption.generate_key()
+
+        # AND: A missing primary encryption key.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=None,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key],
+        ):
+            # WHEN / THEN: Configuration validation raises
+            # the expected application-specific exception.
+            with self.assertRaises(MissingEmailOutboxFernetKey):
+                validate_primary_fernet_configuration()
+
+    def test_validate_primary_fernet_configuration_rejects_invalid_primary_key(self):
+        """
+        Verify that independent primary-key configuration
+        validation rejects an invalid primary encryption key.
+        """
+        # GIVEN: A valid old encryption key.
+        old_key = Encryption.generate_key()
+
+        # AND: An invalid primary encryption key.
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY="not-a-valid-fernet-key",
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[old_key],
+        ):
+            # WHEN / THEN: Configuration validation raises
+            # the expected application-specific exception.
+            with self.assertRaises(InvalidEmailOutboxFernetKey):
+                validate_primary_fernet_configuration()
 

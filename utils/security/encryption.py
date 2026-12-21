@@ -3,7 +3,6 @@ import json
 from cryptography.fernet import Fernet, MultiFernet
 
 
-
 class Encryption:
     """
     Provides string encryption and decryption using Fernet symmetric encryption.
@@ -93,6 +92,29 @@ class Encryption:
 
         return self._fernet.encrypt(serialized_plaintext.encode()).decode()
 
+    def decrypt_bytes(self, encrypted_text: str | bytes) -> bytes:
+        """
+        Authenticate and decrypt a Fernet token, returning the
+        original plaintext bytes without decoding or deserialisation.
+
+        Raises:
+            TypeError: If the encrypted token is not a string or bytes.
+            InvalidToken: If Fernet cannot authenticate or decrypt
+                the token.
+        """
+        if not isinstance(encrypted_text, (str, bytes)):
+            raise TypeError(
+                "encrypted_text must be a str or bytes. "
+                f"Got type {type(encrypted_text).__name__}"
+            )
+
+        if isinstance(encrypted_text, str):
+            token_bytes = encrypted_text.encode("utf-8")
+        else:
+            token_bytes = encrypted_text
+
+        return self._fernet.decrypt(token_bytes)
+
     def decrypt(self, encrypted_text: str | bytes, to_json: bool = False) -> str | dict:
         """Decrypts an encrypted string back into its original string or dictionary.
 
@@ -128,20 +150,12 @@ class Encryption:
             >>> cipher.decrypt(token, to_json=True)
             {'user_id': 42, 'role': 'admin'}
         """
-        if not isinstance(encrypted_text, (str, bytes)):
-            raise TypeError(
-                f"encrypted_text must be a str or bytes. Got type {type(encrypted_text).__name__}"
-            )
 
         if not isinstance(to_json, bool):
-            raise TypeError(f"to_json must be a bool. Got type {type(to_json).__name__}")
-
-        if isinstance(encrypted_text, str):
-            token_bytes = encrypted_text.encode("utf-8")
-        else:
-            token_bytes = encrypted_text
-
-        decrypted_str = self._fernet.decrypt(token_bytes).decode()
+            raise TypeError(
+                f"to_json must be a bool. Got type {type(to_json).__name__}"
+            )
+        decrypted_str = self.decrypt_bytes(encrypted_text).decode()
 
         if to_json:
             return json.loads(decrypted_str)

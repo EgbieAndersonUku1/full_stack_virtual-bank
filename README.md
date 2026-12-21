@@ -49,6 +49,7 @@ The system is designed to simulate banking-style infrastructure and operational 
   - [Bounded Failure Reporting](#bounded-failure-reporting)
   - [Fernet Configuration Preflight Validation](#fernet-configuration-preflight-validation)
   - [Dry-Run Behaviour](#dry-run-behaviour)
+  - [Post-Rotation Primary-Key Verification](#post-rotation-primary-key-verification)
   - [Key Rotation Testing](#testing)
   - [Current Key Rotation Limitations](#current-limitations)
 - [Run Migrations](#run-migrations)
@@ -556,6 +557,94 @@ The dry-run count represents candidate records, not necessarily records requirin
 
 Successful dry-run execution confirms that the configured Fernet keys pass configuration validation. It does not authenticate individual encrypted payloads, determine which encryption key was used, or guarantee that all eligible payloads can be decrypted with the configured keys.
 
+### Post-Rotation Primary-Key Verification
+
+The `verify_email_outbox_keys` management command independently verifies that stored, non-empty email outbox payloads can be authenticated and decrypted using only the current primary Fernet key.
+
+Unlike normal payload decryption, which supports the configured MultiFernet key chain, post-rotation verification deliberately excludes previous encryption keys. This prevents successful fallback decryption from concealing a continued dependency on deprecated keys.
+
+Verification operates at the cryptographic byte level without requiring UTF-8 decoding, JSON deserialisation or application-level payload validation.
+
+The command is read-only. It does not rotate, repair, overwrite or clear encrypted payloads, and it does not modify email outbox lifecycle metadata.
+
+#### Command Usage
+
+Run independent primary-key verification using the default batch size:
+
+```powershell
+python manage.py verify_email_outbox_keys
+```
+
+Alternatively, specify a custom batch size:
+
+```powershell
+python manage.py verify_email_outbox_keys --batch-size 50
+```
+
+The default batch size is 100 records. The `--batch-size` argument must be a positive integer.
+
+A zero or negative batch size raises a controlled `CommandError` before Fernet configuration validation or database record processing begins.
+
+#### Primary-Key Configuration Preflight
+
+The verification command validates `EMAIL_OUTBOX_FERNET_KEY` before retrieving eligible database records, including when no eligible payloads exist.
+
+Missing or invalid primary-key configuration raises a controlled `CommandError` without exposing the configured encryption key.
+
+The command deliberately ignores `EMAIL_OUTBOX_OLD_FERNET_KEYS`. Previous encryption keys are neither validated nor used during independent primary-key verification.
+
+Configuration exception chains are suppressed using `raise ... from None` to reduce the risk of sensitive configuration details appearing in standard formatted tracebacks.
+
+Successful configuration validation establishes that the primary key is structurally valid. It does not establish that the configured key is the intended operational key.
+
+#### Verification Scope and Batch Processing
+
+The verification command examines every email outbox record containing a non-empty encrypted payload, regardless of its lifecycle status.
+
+Records with empty payloads are excluded because they contain no encrypted material requiring verification.
+
+Eligible records are retrieved using bounded keyset pagination, ordered by primary key. Each batch retrieves only the record ID and encrypted payload rather than complete model instances.
+
+This approach limits the number of records retrieved per batch and avoids unnecessary model instantiation and per-record database retrieval queries.
+
+Verification does not acquire explicit row-level locks or perform database modifications.
+
+Keyset pagination does not provide a consistent database-wide snapshot. Concurrent record creation, payload modification or payload clearing may affect verification coverage.
+
+#### Verification Results and Failure Handling
+
+The command maintains separate counts of successfully verified and failed payloads.
+
+A payload passes verification when it can be authenticated and decrypted using only the current primary Fernet key.
+
+A payload that raises `InvalidToken` is counted as a verification failure. This does not distinguish between encryption under a different key, malformed ciphertext or corrupted ciphertext.
+
+Record-level cryptographic failures do not interrupt verification of subsequent eligible records.
+
+The command retains at most 20 failed record IDs for diagnostic reporting while maintaining the complete failure count. Additional failed record IDs are omitted, and the number omitted is reported.
+
+After completing the verification sweep, the command reports the total number of examined, verified and failed records.
+
+If any payload fails verification, the command raises `CommandError` and does not emit the success message.
+
+Unexpected operational failures, including database retrieval failures, propagate immediately rather than being misclassified as cryptographic verification failures. An interrupted sweep does not emit the normal completion summary or success message.
+
+#### Verification Security and Key Retirement Boundaries
+
+Verification diagnostics are designed to report aggregate counts and bounded failed record IDs without exposing encryption keys, encrypted payloads or decrypted payload contents.
+
+Successful verification establishes that every payload examined during the completed sweep was authenticated and decrypted using the configured primary Fernet key.
+
+It does not establish application-level payload validity, database-wide snapshot consistency or protection against subsequent writes using deprecated keys.
+
+All payload-producing writers must use the new primary key before the rotation sweep begins. Operational safeguards must prevent subsequent writes using deprecated encryption keys.
+
+Successful primary-key verification is a necessary but not sufficient condition for retiring previous encryption keys.
+
+Previous keys must remain securely available until all relevant encrypted data dependencies, backup and recovery requirements, and operational retirement conditions have been assessed.
+
+The verification command does not automatically remove previous encryption keys or modify encryption configuration.
+
 ### Security Considerations
 
 - Previous encryption keys must remain available throughout the rotation process.
@@ -571,7 +660,7 @@ Successful dry-run execution confirms that the configured Fernet keys pass confi
 
 ### Testing
 
-The key rotation management command currently has 32 passing automated tests.
+The key rotation management command currently has 34 passing automated tests.
 
 Test coverage includes:
 
@@ -621,22 +710,94 @@ Run the management command test suite:
 
 **Current Result: 34 tests passing.**
 
+#### Post-Rotation Verification Tests
+
+The independent post-rotation verification management command has 17 passing automated tests.
+
+Test coverage includes:
+
+- Zero batch-size rejection.
+- Negative batch-size rejection.
+- Missing primary-key configuration rejection.
+- Invalid primary-key configuration rejection.
+- Independence from invalid previous-key configuration.
+- Successful verification when no eligible payloads exist.
+- Rejection of payloads encrypted using a previous key.
+- Rejection of payloads encrypted using an unknown key.
+- Rejection of malformed encrypted payloads.
+- Successful cryptographic verification of non-UTF-8 plaintext.
+- Continued verification after an individual record fails.
+- Verification scope based on non-empty payloads across lifecycle statuses.
+- Bounded keyset pagination, exact record coverage and deterministic ordering.
+- Record state preservation and absence of detected database modification queries during successful verification.
+- Bounded failure reporting with accurate aggregate counts and omitted record ID reporting.
+- Propagation of simulated operational database failures without misleading completion or success messages.
+- Protection against disclosure of synthetic sensitive values through standard output, standard error and command exception messages.
+
+Run the dedicated verification command test suite:
+
+```powershell
+python manage.py test email_outbox.tests.test_verify_email_outbox_keys
+```
+
+**Current Result: 17 tests passing.**
+
+#### Cryptographic Helper Regression Tests
+
+The encryption utility now provides a byte-level decryption method, `decrypt_bytes()`, which separates cryptographic authentication and decryption from plaintext decoding and JSON deserialisation.
+
+Six additional encryption utility tests cover:
+
+- Preservation of original plaintext bytes.
+- Acceptance of encrypted tokens supplied as bytes.
+- Successful decryption of non-UTF-8 plaintext.
+- Rejection of unsupported encrypted token types.
+- Rejection of malformed encrypted tokens.
+- Rejection of tokens encrypted using a different key.
+
+Seven additional payload codec tests cover:
+
+- Primary-key verification of non-UTF-8 plaintext.
+- Primary-key verification with missing primary-key configuration.
+- Primary-key verification with invalid primary-key configuration.
+- Primary-key verification independently of invalid previous-key configuration.
+- Primary-key configuration preflight independently of invalid previous-key configuration.
+- Preflight rejection of missing primary-key configuration.
+- Preflight rejection of invalid primary-key configuration.
+
+Run the dedicated cryptographic helper test suites:
+
+```powershell
+python manage.py test utils.tests.test_encryption
+python manage.py test email_outbox.tests.test_payload_codec
+```
+
+**Current Results:**
+
+- Encryption utility: 17 tests.
+- Payload codec: 29 tests.
+
+Both modules passed within the final combined regression suite.
+
 #### Configuration Parsing Tests
 
 Seven independent unit tests cover empty configuration, single and multiple keys, whitespace normalisation, malformed empty entries, trailing commas and whitespace-only input. Five manual configuration smoke tests also verified environment-based settings before the parser extraction.
 
 ```powershell
 python -m unittest utils.tests.test_configuration -v
-python manage.py test email_outbox utils.tests.test_configuration
+python manage.py test email_outbox utils.tests.test_configuration utils.tests.test_encryption
 ```
 
 | Test Suite | Passing Tests |
 |---|---:|
 | Key rotation management command (subset) | 34 |
-| Other email outbox tests | 94 |
-| Email outbox subtotal | 128 |
+| Post-rotation verification command (subset) | 17 |
+| Payload codec (subset) | 29 |
+| Other email outbox tests | 72 |
+| **Email outbox subtotal** | **152** |
 | Configuration parser | 7 |
-| **Combined total** | **135** |
+| Encryption utility | 17 |
+| **Combined total** | **176** |
 
 ### Current Limitations
 
@@ -651,12 +812,23 @@ python manage.py test email_outbox utils.tests.test_configuration
 - Stale candidate eligibility revalidation and cancellation state preservation have been verified through a deterministic lifecycle transition after candidate discovery.
 - Crash durability, preservation of committed progress following actual operational database failures and general concurrent-writer safety remain unverified. Future email outbox worker write paths will require dedicated concurrency verification.
 - All writers must use the new primary key before the rotation sweep; keyset pagination is not a snapshot.
-- Verify that no relevant payload requires a previous key before retiring it.
-- A documented operational key rotation procedure remains outstanding.
+- Independent primary-key verification is implemented and regression-tested, including byte-level cryptographic verification, bounded batch processing, read-only behaviour and bounded failure reporting.
+- Verification deliberately excludes previous encryption keys and does not establish application-level payload validity.
+- Verification does not provide database-wide snapshot consistency or prevent subsequent writes using deprecated encryption keys.
+- Verification diagnostics have been tested against disclosure of synthetic sensitive values through standard output, standard error and command exception messages. Comprehensive diagnostic confidentiality remains unverified.
+- Verification behaviour under operational database failure has been tested using simulated exceptions, not an actual PostgreSQL outage.
+- Successful primary-key verification is necessary but not sufficient for safe retirement of previous encryption keys.
+- A documented operational key rotation and key retirement procedure remains outstanding.
 
 ### Production Readiness
 
-The key rotation implementation remains under development. The command examples above document the interface, not an approved production rotation procedure. Do not perform an actual key rotation until operational safeguards and verification procedures are complete.
+The key rotation and independent post-rotation verification capabilities are implemented and regression-tested within their documented boundaries.
+
+The command examples above document the available management command interfaces, not an approved production key rotation procedure.
+
+Do not perform an actual production key rotation or retire previous encryption keys until the operational rotation and retirement procedure has been documented and the required operational safeguards have been established.
+
+Successful automated regression testing does not independently establish production readiness.
 
 Phase 4 remains in progress.
 

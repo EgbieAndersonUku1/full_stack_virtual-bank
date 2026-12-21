@@ -1,5 +1,5 @@
 from django.test import TestCase
-from cryptography.fernet import InvalidToken
+from cryptography.fernet import Fernet, InvalidToken
 
 from utils.security.encryption import Encryption
 
@@ -163,8 +163,103 @@ class EncryptionTest(TestCase):
                          payload,
                          "Decrypted payload should match plaintext payload")
 
+    def test_decrypt_bytes_returns_original_plaintext_bytes(self):
+        """
+        Verify that byte-level decryption returns the original
+        plaintext bytes without performing text decoding.
+        """
+        # GIVEN: A valid encryption key and plaintext.
+        encrypted_text = self.encryption.encrypt(self.plaintext)
+        expected_bytes = self.plaintext.encode("utf-8")
 
+        # WHEN: The encrypted token is decrypted at byte level.
+        decrypted_bytes = self.encryption.decrypt_bytes(encrypted_text)
 
+        # THEN: The original plaintext bytes are returned.
+        self.assertIsInstance(decrypted_bytes, bytes)
+        self.assertEqual(decrypted_bytes, expected_bytes)
 
+    def test_decrypt_bytes_accepts_bytes_token(self):
+        """
+        Verify that byte-level decryption accepts an encrypted
+        token supplied as bytes.
+        """
+        # GIVEN: An encrypted token represented as bytes.
+        encrypted_text = self.encryption.encrypt(self.plaintext)
+        token_bytes = encrypted_text.encode("utf-8")
+        expected_bytes = self.plaintext.encode("utf-8")
 
+        # WHEN: The bytes token is decrypted.
+        decrypted_bytes = self.encryption.decrypt_bytes(token_bytes)
+
+        # THEN: The original plaintext bytes are returned.
+        self.assertIsInstance(decrypted_bytes, bytes)
+        self.assertEqual(decrypted_bytes, expected_bytes)
+
+    def test_decrypt_bytes_handles_non_utf8_plaintext(self):
+        """
+        Verify that byte-level decryption preserves plaintext
+        bytes that cannot be decoded as UTF-8.
+        """
+        # GIVEN: Plaintext bytes that are not valid UTF-8.
+        original_bytes = b"\xff\xfe"
+
+        # AND: A valid Fernet token containing those bytes.
+        encrypted_token = Fernet(
+            self.encryption_key.encode()
+        ).encrypt(original_bytes)
+
+        # WHEN: The token is decrypted at byte level.
+        decrypted_bytes = self.encryption.decrypt_bytes(encrypted_token)
+
+        # THEN: The exact original bytes are returned.
+        self.assertIsInstance(decrypted_bytes, bytes)
+        self.assertEqual(decrypted_bytes, original_bytes)
+
+        # AND: Text-level decryption fails during UTF-8 decoding.
+        with self.assertRaises(UnicodeDecodeError):
+            self.encryption.decrypt(encrypted_token)
+
+    def test_decrypt_bytes_rejects_invalid_input_type(self):
+        """
+        Verify that byte-level decryption rejects an encrypted
+        token supplied using an unsupported input type.
+        """
+        # GIVEN: An unsupported encrypted token input type.
+        invalid_token = 12345
+
+        # WHEN / THEN: Byte-level decryption raises TypeError.
+        with self.assertRaisesRegex(
+            TypeError,
+            r"encrypted_text must be a str or bytes\. Got type int",
+        ):
+            self.encryption.decrypt_bytes(invalid_token)
+
+    def test_decrypt_bytes_rejects_malformed_token(self):
+        """
+        Verify that byte-level decryption rejects a malformed
+        Fernet token by raising InvalidToken.
+        """
+        # GIVEN: A malformed Fernet token.
+        malformed_token = "not-a-valid-fernet-token"
+
+        # WHEN / THEN: Byte-level decryption raises InvalidToken.
+        with self.assertRaises(InvalidToken):
+            self.encryption.decrypt_bytes(malformed_token)
+
+    def test_decrypt_bytes_rejects_token_encrypted_with_different_key(self):
+        """
+        Verify that byte-level decryption rejects a valid
+        Fernet token encrypted using a different key.
+        """
+        # GIVEN: A different encryption key.
+        different_key = Encryption.generate_key()
+        different_encryption = Encryption(different_key)
+
+        # AND: A valid token encrypted using that key.
+        encrypted_token = different_encryption.encrypt(self.plaintext)
+
+        # WHEN / THEN: Decryption using the original key fails.
+        with self.assertRaises(InvalidToken):
+            self.encryption.decrypt_bytes(encrypted_token)
 

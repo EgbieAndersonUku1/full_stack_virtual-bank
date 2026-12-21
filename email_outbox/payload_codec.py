@@ -15,6 +15,46 @@ from utils.security.encryption import Encryption
 logger = logging.getLogger(__name__)
 
 
+def validate_primary_fernet_configuration() -> None:
+    """
+    Validate the primary email outbox Fernet key independently
+    of old encryption keys and encrypted payloads.
+
+    Raises:
+        MissingEmailOutboxFernetKey: If the primary key is
+            missing or empty.
+        InvalidEmailOutboxFernetKey: If the primary key is
+            invalid.
+    """
+    _get_primary_encryption()
+
+
+def _get_primary_encryption() -> Encryption:
+    """
+    Build and return an Encryption instance using only the
+    current primary email outbox encryption key.
+
+    Raises:
+        MissingEmailOutboxFernetKey: If the primary key is
+            missing or empty.
+        InvalidEmailOutboxFernetKey: If the primary key is
+            invalid.
+    """
+    primary_key = getattr(settings, "EMAIL_OUTBOX_FERNET_KEY", None)
+
+    if not primary_key:
+        raise MissingEmailOutboxFernetKey(
+            "EMAIL_OUTBOX_FERNET_KEY is not configured."
+        )
+
+    try:
+        return Encryption(encryption_key=primary_key)
+    except (ValueError, TypeError) as exc:
+        raise InvalidEmailOutboxFernetKey(
+            "Fernet key must be 32 url-safe base64-encoded bytes"
+        ) from exc
+
+
 def _get_fernet() -> MultiFernet:
     """
     Build and return a MultiFernet instance configured with the primary
@@ -51,7 +91,6 @@ def _get_fernet() -> MultiFernet:
         ) from exc
 
 
-
 def is_encrypted_with_primary_key(encrypted_payload: str) -> bool:
     """
     Determine whether an encrypted payload can be authenticated
@@ -60,20 +99,12 @@ def is_encrypted_with_primary_key(encrypted_payload: str) -> bool:
     Return True if the primary key can decrypt the payload,
     otherwise return False.
     """
-    primary_key = getattr(settings, "EMAIL_OUTBOX_FERNET_KEY", None)
 
-    if not primary_key:
-        raise MissingEmailOutboxFernetKey("EMAIL_OUTBOX_FERNET_KEY is not configured.")
-
+    encryption = _get_primary_encryption()
     try:
-        Encryption(encryption_key=primary_key).decrypt(encrypted_payload)
+        encryption.decrypt_bytes(encrypted_payload)
     except InvalidToken:
         return False
-    except (ValueError, TypeError) as exc:
-        raise InvalidEmailOutboxFernetKey(
-            "Fernet key must be 32 url-safe base64-encoded bytes"
-        ) from exc
-
     return True
 
 
