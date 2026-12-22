@@ -60,15 +60,15 @@ class Encryption:
             encryption_key = Encryption.generate_key()
 
             # Store the key in your .env file:
-            EMAIL_OUTBOX_ENCRYPTION_KEY=<generated-key>
+            EMAIL_OUTBOX_FERNET_KEY=<generated-key>
 
             # Load it in settings.py:
-            EMAIL_OUTBOX_ENCRYPTION_KEY = os.getenv(
-                "EMAIL_OUTBOX_ENCRYPTION_KEY"
+            EMAIL_OUTBOX_FERNET_KEY = os.getenv(
+                "EMAIL_OUTBOX_FERNET_KEY"
             )
 
             # Use it in your application:
-            encryption = Encryption(settings.EMAIL_OUTBOX_ENCRYPTION_KEY)
+            encryption = Encryption(settings.EMAIL_OUTBOX_FERNET_KEY)
             ciphertext = encryption.encrypt("Sensitive email payload")
 
         Returns:

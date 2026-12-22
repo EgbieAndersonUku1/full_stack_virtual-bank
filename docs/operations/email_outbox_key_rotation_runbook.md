@@ -463,7 +463,6 @@ The following limitations remain relevant:
 
 - The standalone key generation script exposes generated encryption keys through standard output.
 - The standalone script has not been established as a secure production key provisioning mechanism.
-- The `Encryption.generate_key()` docstring contains an outdated example configuration setting name.
 - A production secret management mechanism has not yet been established and validated within this runbook.
 - Secure configuration distribution and consistent process-level configuration adoption require deployment-specific validation.
 - Automated key lifecycle management and retirement are not implemented within the reviewed email outbox rotation workflow.
@@ -842,13 +841,13 @@ Any rollback must be coordinated across relevant application processes and asses
 
 ### 7.11 Current Configuration Maintenance Findings
 
-The reviewed `src/settings.py` implementation contains redundant primary-key and intermediate previous-key configuration assignments.
+The previously identified redundant primary-key and intermediate previous-key configuration assignments in `src/settings.py` have been removed under KR-005.
 
-The effective previous-key configuration is assigned through `parse_old_fernet_keys()`.
+The canonical primary-key configuration and the effective `parse_old_fernet_keys()` parsing mechanism have been preserved.
 
-The redundant assignments should be reviewed and removed through a separately controlled maintenance change.
+The cleanup has been reviewed and validated through the full 219-test regression suite and Django system check.
 
-No configuration cleanup or operational encryption configuration changes are authorised as part of this documentation-only milestone.
+This maintenance change does not establish production configuration transition readiness.
 
 ## 8. Pre-Rotation Validation and Dry-Run Execution
 
@@ -3851,14 +3850,14 @@ They do not represent confirmed repository issue numbers or completed implementa
 | Reference | Outstanding improvement | Classification | Status |
 |---|---|---|---|
 | KR-001 | Establish secure production key provisioning that does not rely on unrestricted plaintext terminal output. | Operational security | Open |
-| KR-002 | Correct the outdated encryption configuration setting reference in the encryption key generation docstring. | Documentation maintenance | Deferred |
+| KR-002 | Correct the outdated encryption configuration setting reference in the encryption key generation docstring. | Documentation maintenance | Resolved |
 | KR-003 | Establish and validate production secret management infrastructure. | Infrastructure | Open |
 | KR-004 | Validate secure encryption configuration distribution and adoption. | Operational security | Open |
-| KR-005 | Remove redundant email outbox encryption configuration assignments from Django settings. | Configuration maintenance | Deferred |
+| KR-005 | Remove redundant email outbox encryption configuration assignments from Django settings. | Configuration maintenance | Resolved |
 | KR-006 | Establish application-wide writer coordination following producer and worker integration. | Application integration | Open |
 | KR-007 | Validate concurrency safeguards and controlled verification scope against the intended deployment database. | Operational validation | Open |
 | KR-008 | Validate encryption configuration transition and rollback procedures. | Operational validation | Open |
-| KR-009 | Correct the misleading comment describing the return type of `_get_fernet()` in the payload codec. | Documentation maintenance | Deferred |
+| KR-009 | Correct the misleading comment describing the return type of `_get_fernet()` in the payload codec. | Documentation maintenance | Resolved |
 | KR-010 | Validate operational failure handling and recovery procedures. | Operational validation | Open |
 | KR-011 | Validate database restoration and external side-effect reconciliation following email outbox worker integration. | Application recovery | Open |
 | KR-012 | Establish and validate production database backup and restoration procedures. | Infrastructure recovery | Open |
@@ -3878,17 +3877,15 @@ The selected provisioning mechanism must avoid unnecessary exposure of actual en
 
 ### 15.7 KR-002 — Outdated Encryption Configuration Docstring
 
-The encryption key generation utility contains a documentation reference to:
+**Status: Resolved**
 
-`EMAIL_OUTBOX_ENCRYPTION_KEY`
+The outdated `EMAIL_OUTBOX_ENCRYPTION_KEY` configuration references in the `Encryption.generate_key()` docstring have been replaced with the canonical `EMAIL_OUTBOX_FERNET_KEY` setting.
 
-The implemented primary encryption configuration setting is:
+All four outdated references have been corrected.
 
-`EMAIL_OUTBOX_FERNET_KEY`
+The change affects source-code documentation only and does not modify the encryption key generation mechanism.
 
-The outdated documentation reference should be corrected through a separately reviewed maintenance change.
-
-This finding concerns documentation accuracy and does not independently establish a runtime encryption defect.
+Validation completed successfully through source-code review, the full 219-test regression suite and the Django system check.
 
 ### 15.8 KR-003 — Production Secret Management
 
@@ -3924,18 +3921,17 @@ The rotation and verification management commands do not independently validate 
 
 ### 15.10 KR-005 — Redundant Configuration Assignments
 
-The reviewed Django settings contain redundant email outbox encryption configuration assignments.
+**Status: Resolved**
 
-The identified maintenance concerns include:
+The redundant email outbox encryption configuration assignments in `src/settings.py` have been removed.
 
-- Duplicate primary encryption key assignment.
-- Redundant intermediate previous-key configuration assignments.
+The cleanup removed the duplicate primary-key assignment and both unused intermediate `old_keys` assignments.
 
-The effective previous-key parsing mechanism must be preserved during cleanup.
+The canonical primary-key configuration and the effective `parse_old_fernet_keys()` parsing mechanism have been preserved.
 
-The configuration cleanup must be separately reviewed and validated against the applicable configuration parser tests.
+Validation confirmed that no references to the removed `old_keys` variable remain within `src/settings.py`.
 
-This maintenance activity is deferred from the current operational runbook documentation milestone.
+The full 219-test regression suite and Django system check completed successfully.
 
 ### 15.11 KR-006 — Application-Wide Writer Coordination
 
@@ -3976,13 +3972,15 @@ Rollback procedures must not remove access to encryption keys required by the re
 
 ### 15.14 KR-009 — Misleading MultiFernet Return-Type Comment
 
-The reviewed payload codec contains an inline comment describing `_get_fernet()` as returning an `Encryption` instance.
+**Status: Resolved**
 
-The implemented function returns a `MultiFernet` instance.
+The misleading inline comment describing `_get_fernet()` as returning an `Encryption` instance has been corrected.
 
-The comment should be corrected through a separately reviewed documentation maintenance change.
+The revised comment accurately describes application payload validation before serialisation to bytes for MultiFernet encryption.
 
-The finding concerns source-code documentation accuracy and does not independently establish a runtime defect.
+The payload validation and cryptographic implementation remain unchanged.
+
+The full 219-test regression suite and Django system check completed successfully.
 
 ### 15.15 KR-010 — Operational Failure Recovery Validation
 
@@ -4073,17 +4071,17 @@ The actual destruction mechanism must be assessed against the selected secret ma
 
 ### 15.21 Maintenance and Operational Requirement Separation
 
-Deferred source-code documentation and configuration maintenance findings must be distinguished from production operational readiness requirements.
+The following source-code documentation and configuration maintenance findings have been resolved:
 
-The following identified maintenance activities are deferred from the current runbook documentation milestone:
+- KR-002 — Outdated encryption configuration docstring.
+- KR-005 — Redundant encryption configuration assignments.
+- KR-009 — Misleading MultiFernet return-type comment.
 
-- KR-002.
-- KR-005.
-- KR-009.
+All three corrections have been reviewed and validated through the full 219-test application regression suite and Django system check.
 
-These maintenance activities should be addressed through separately reviewed source-code changes.
+The remaining 12 infrastructure, application integration, security and operational validation requirements remain open.
 
-Outstanding infrastructure, application integration and operational validation requirements must remain visible until their applicable acceptance criteria have been satisfied.
+Resolution of these maintenance findings does not independently establish production rotation readiness.
 
 ### 15.22 Improvement Register Maintenance
 
@@ -4106,7 +4104,7 @@ The current register records requirements identified during runbook preparation 
 
 The outstanding requirements identified in this section must be assessed against the production readiness gates defined in Section 16.
 
-Deferred maintenance findings must be reviewed for their impact on operational accuracy and security.
+The resolution of the three maintenance findings does not remove the outstanding operational security, infrastructure and application integration requirements.
 
 Mandatory infrastructure, application integration, recovery and security requirements must be satisfied before production rotation is authorised.
 

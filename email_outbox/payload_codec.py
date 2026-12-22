@@ -115,9 +115,8 @@ def encrypt_payload(email_type: str, payload: dict) -> str:
 
     Returns an encrypted token suitable for database storage.
     """
-    # _get_fernet() returns an Encryption instance, which allows both strings
-    # and dictionaries. Since this payload must strictly be a dictionary,
-    # we validate the type explicitly before encrypting
+    # Validate the application payload before serialising it
+    # to bytes for MultiFernet encryption.
     PayloadValidator.validate_payload(email_type, payload)
 
     serialized_payload = json.dumps(
