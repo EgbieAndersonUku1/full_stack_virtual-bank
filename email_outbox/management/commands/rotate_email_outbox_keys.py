@@ -175,4 +175,3 @@ class Command(BaseCommand):
             yield record_ids
 
             last_id = record_ids[-1]
-
