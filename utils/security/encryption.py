@@ -1,7 +1,6 @@
 import json
 
-from cryptography.fernet import Fernet
-
+from cryptography.fernet import Fernet, MultiFernet
 
 
 class Encryption:
@@ -33,6 +32,17 @@ class Encryption:
                 )
 
     @staticmethod
+    def build_multi_fernet(primary_key: str, old_keys: list) -> MultiFernet:
+
+        if not isinstance(primary_key, str):
+            raise ValueError(f"The primary_key is not a string. Expected a string got type {type(primary_key).__name__}")
+        if not isinstance(old_keys, list):
+            raise TypeError(f"The old keys must me a list. Expected a list got type {type(old_keys).__name__}")
+
+        fernets = [Fernet(primary_key), *(Fernet(key) for key in old_keys)]
+        return MultiFernet(fernets)
+
+    @staticmethod
     def generate_key():
         """
         Generate a valid Fernet encryption key.
@@ -50,15 +60,15 @@ class Encryption:
             encryption_key = Encryption.generate_key()
 
             # Store the key in your .env file:
-            EMAIL_OUTBOX_ENCRYPTION_KEY=<generated-key>
+            EMAIL_OUTBOX_FERNET_KEY=<generated-key>
 
             # Load it in settings.py:
-            EMAIL_OUTBOX_ENCRYPTION_KEY = os.getenv(
-                "EMAIL_OUTBOX_ENCRYPTION_KEY"
+            EMAIL_OUTBOX_FERNET_KEY = os.getenv(
+                "EMAIL_OUTBOX_FERNET_KEY"
             )
 
             # Use it in your application:
-            encryption = Encryption(settings.EMAIL_OUTBOX_ENCRYPTION_KEY)
+            encryption = Encryption(settings.EMAIL_OUTBOX_FERNET_KEY)
             ciphertext = encryption.encrypt("Sensitive email payload")
 
         Returns:
@@ -82,7 +92,30 @@ class Encryption:
 
         return self._fernet.encrypt(serialized_plaintext.encode()).decode()
 
-    def decrypt(self, encrypted_text: str, to_json: bool = False) -> str | dict:
+    def decrypt_bytes(self, encrypted_text: str | bytes) -> bytes:
+        """
+        Authenticate and decrypt a Fernet token, returning the
+        original plaintext bytes without decoding or deserialisation.
+
+        Raises:
+            TypeError: If the encrypted token is not a string or bytes.
+            InvalidToken: If Fernet cannot authenticate or decrypt
+                the token.
+        """
+        if not isinstance(encrypted_text, (str, bytes)):
+            raise TypeError(
+                "encrypted_text must be a str or bytes. "
+                f"Got type {type(encrypted_text).__name__}"
+            )
+
+        if isinstance(encrypted_text, str):
+            token_bytes = encrypted_text.encode("utf-8")
+        else:
+            token_bytes = encrypted_text
+
+        return self._fernet.decrypt(token_bytes)
+
+    def decrypt(self, encrypted_text: str | bytes, to_json: bool = False) -> str | dict:
         """Decrypts an encrypted string back into its original string or dictionary.
 
         Because the Encryption class accepts both strings and dictionaries,
@@ -92,7 +125,7 @@ class Encryption:
         to reconstruct and return the original dictionary.
 
         Args:
-            encrypted_text (str): The encrypted string to be decrypted.
+            encrypted_text (str | bytes): The encrypted string or bytes to be decrypted.
             to_json (bool, optional): If True, parses the decrypted string as
                 JSON and returns a dictionary. Defaults to False.
 
@@ -117,12 +150,12 @@ class Encryption:
             >>> cipher.decrypt(token, to_json=True)
             {'user_id': 42, 'role': 'admin'}
         """
-        self._validate(encrypted_text)
 
         if not isinstance(to_json, bool):
-            raise TypeError(f"to_json must be a bool. Got type {type(to_json).__name__}")
-
-        decrypted_str = self._fernet.decrypt(encrypted_text.encode()).decode()
+            raise TypeError(
+                f"to_json must be a bool. Got type {type(to_json).__name__}"
+            )
+        decrypted_str = self.decrypt_bytes(encrypted_text).decode()
 
         if to_json:
             return json.loads(decrypted_str)
