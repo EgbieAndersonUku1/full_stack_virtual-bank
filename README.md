@@ -274,7 +274,7 @@ For local development, the payload URL allowlist in `src/settings.py` currently 
 
 ## Email Outbox Fernet Key Rotation (Phase 4)
 
-**Status:** In Progress
+**Status:** Development Complete — Production Readiness Outstanding
 
 ### Overview
 
@@ -793,11 +793,34 @@ python manage.py test email_outbox utils.tests.test_configuration utils.tests.te
 | Key rotation management command (subset) | 34 |
 | Post-rotation verification command (subset) | 17 |
 | Payload codec (subset) | 29 |
+| Key rotation lifecycle integration tests | 3 |
 | Other email outbox tests | 72 |
-| **Email outbox subtotal** | **152** |
+| **Email outbox subtotal** | **155** |
 | Configuration parser | 7 |
 | Encryption utility | 17 |
-| **Combined total** | **176** |
+| **Combined total** | **179** |
+
+#### Key Rotation Lifecycle Integration Tests
+
+Three isolated application-level integration tests cover:
+
+- Successful configuration transition, dry run, rotation, independent verification and simulated previous-key removal.
+- Partial rotation and controlled forward recovery following a missing historical encryption key.
+- Historical ciphertext dependencies and temporary historical key recovery following successful live payload rotation.
+
+Run the dedicated lifecycle integration test suite:
+
+```powershell
+python manage.py test email_outbox.tests.test_key_rotation_lifecycle --verbosity 2
+```
+
+**Current result: 3 tests passing.**
+
+The full application regression suite now contains 222 passing tests. The Django system check identified no issues.
+
+The rehearsal uses disposable encryption keys, synthetic payloads, temporary configuration overrides and an isolated test database.
+
+Detailed rehearsal evidence is recorded in Section 15.24 of the [Email Outbox Key Rotation and Key Retirement Runbook](docs/operations/email_outbox_key_rotation_runbook.md).
 
 ### Current Limitations
 
@@ -818,19 +841,46 @@ python manage.py test email_outbox utils.tests.test_configuration utils.tests.te
 - Verification diagnostics have been tested against disclosure of synthetic sensitive values through standard output, standard error and command exception messages. Comprehensive diagnostic confidentiality remains unverified.
 - Verification behaviour under operational database failure has been tested using simulated exceptions, not an actual PostgreSQL outage.
 - Successful primary-key verification is necessary but not sufficient for safe retirement of previous encryption keys.
-- A documented operational key rotation and key retirement procedure remains outstanding.
+- A draft operational key rotation and key retirement runbook has been completed. Deployment-specific validation, operational authorisation and production key retirement safeguards remain outstanding.
+- Isolated lifecycle integration tests provide supporting application-level recovery evidence but do not establish production infrastructure, backup restoration or deployment-level concurrency guarantees.
 
 ### Production Readiness
 
-The key rotation and independent post-rotation verification capabilities are implemented and regression-tested within their documented boundaries.
+The application-level email outbox encryption key rotation and independent post-rotation primary-key verification capabilities have been implemented and regression-tested.
 
-The command examples above document the available management command interfaces, not an approved production key rotation procedure.
+The development milestone includes:
 
-Do not perform an actual production key rotation or retire previous encryption keys until the operational rotation and retirement procedure has been documented and the required operational safeguards have been established.
+- MultiFernet encryption and decryption support.
+- Previous-key configuration parsing and validation.
+- Bounded key rotation processing.
+- Independent primary-key verification.
+- Operational failure handling and controlled re-execution.
+- Isolated lifecycle and recovery integration tests.
+- Operational key rotation and key retirement documentation.
+- Resolution of the identified source-code documentation and configuration maintenance findings.
 
-Successful automated regression testing does not independently establish production readiness.
+The full application regression suite contains 222 passing tests.
 
-Phase 4 remains in progress.
+The [Email Outbox Key Rotation and Key Retirement Runbook](docs/operations/email_outbox_key_rotation_runbook.md) defines the proposed operational requirements, recovery procedures, historical key dependency safeguards and previous-key retirement criteria.
+
+The runbook is a draft operational framework and has not been approved for production execution.
+
+Outstanding requirements include:
+
+- Email outbox producer and worker integration.
+- Production secret management and secure configuration distribution.
+- Application-wide writer coordination and concurrency validation.
+- Production database backup and restoration validation.
+- Historical encryption key dependency management.
+- Deployment-specific operational rehearsal.
+- Independent operational authorisation.
+- Previous-key retirement and permanent destruction validation.
+
+The command examples documented above describe the implemented management command interfaces. They do not authorise production execution.
+
+Successful automated testing and isolated lifecycle rehearsal do not independently establish production readiness.
+
+**Phase 4 application-level development is complete. Production operational readiness and authorisation remain outstanding.**
 
 ---
 
