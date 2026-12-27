@@ -4110,6 +4110,52 @@ Mandatory infrastructure, application integration, recovery and security require
 
 Completion of the operational runbook documentation milestone does not independently establish completion of the wider transactional email outbox implementation phase.
 
+### 15.24 Isolated Key Rotation Lifecycle Rehearsal Evidence
+
+An isolated application-level encryption key rotation rehearsal has been implemented in:
+
+`email_outbox/tests/test_key_rotation_lifecycle.py`
+
+The rehearsal uses Django's `TransactionTestCase`, temporary encryption configuration overrides, disposable Fernet encryption keys and synthetic email outbox records.
+
+The following integration scenarios have been executed successfully:
+
+| Test scenario | Result |
+|---|---|
+| Successful key rotation lifecycle | Passed |
+| Partial rotation and forward recovery | Passed |
+| Historical encryption key dependency and recovery | Passed |
+
+The rehearsal provides supporting application-level evidence for:
+
+- Transitional encryption configuration.
+- Non-mutating dry-run execution.
+- Rotation of payloads encrypted using retained previous keys.
+- Preservation of already-rotated encrypted payloads.
+- Independent primary-key verification.
+- Controlled rotation re-execution.
+- Preservation of committed progress following fail-fast termination.
+- Forward recovery following restoration of a missing historical encryption key.
+- Simulated removal of previous keys from active configuration.
+- Retention of historical ciphertext dependencies.
+- Temporary historical key access and subsequent withdrawal.
+
+The validation results were:
+
+- Targeted lifecycle integration suite: 3 tests passed in 2.821 seconds.
+- Full application regression suite: 222 tests passed in 30.614 seconds.
+- Django system check: no issues identified.
+
+The historical recovery scenario uses an in-memory representation of historical ciphertext. It does not perform actual database backup restoration or infrastructure-level secret recovery.
+
+The rehearsal does not establish production database concurrency guarantees, application-wide writer coordination, deployment configuration adoption, infrastructure recovery readiness or permanent key destruction readiness.
+
+The outstanding operational requirements identified in the improvement register remain open.
+
+No actual operational encryption keys were retired or destroyed during the rehearsal.
+
+Successful completion of this application-level rehearsal does not constitute authorisation to execute production encryption key rotation.
+
 ## 16. Production Rotation Readiness Checklist
 
 Production encryption key rotation must be authorised only after the applicable technical, infrastructure, application integration, operational recovery and governance requirements have been satisfied.
