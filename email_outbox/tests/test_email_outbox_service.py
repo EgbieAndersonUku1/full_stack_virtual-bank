@@ -1,8 +1,12 @@
+from datetime import timedelta
 from uuid import uuid4
 
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
+from django.db import transaction
+from django.contrib.auth import get_user_model
 
+from authentication.models import Verification
 from email_outbox.models import (
     EmailOutbox,
     EmailOutboxPriority,
@@ -11,8 +15,11 @@ from email_outbox.models import (
 )
 from email_outbox.payload_codec import decrypt_payload
 from email_outbox.services.email_outbox_service import EmailOutboxService
-from utils.custom_errors import EmailOutBoxPayloadIsNotADictionary, MissingEmailOutboxFernetKey, UnsupportedSecurityEvent
+from utils.custom_errors import MissingEmailOutboxFernetKey, UnsupportedSecurityEvent
 from utils.security.encryption import Encryption
+
+
+User = get_user_model()
 
 
 class EmailOutboxServiceTests(TestCase):
@@ -382,3 +389,283 @@ class EmailOutboxServiceTests(TestCase):
 
                     # THEN
                     self.assertFalse(EmailOutbox.objects.exists())
+
+class EmailOutboxServiceTransactionTests(TransactionTestCase):
+    """
+    Tests for transaction boundaries, committed persistence
+    and rollback behaviour of the email outbox service.
+    """
+
+    def test_create_request_commits_with_caller_transaction(self):
+        """
+        Verify that an email outbox request survives
+        successful completion of the caller's transaction.
+        """
+
+        # GIVEN
+        payload = {
+            "schema_version": 1,
+            "template": "security_alert",
+            "context": {
+                "event": "password_changed",
+            },
+        }
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+
+            # WHEN
+            with transaction.atomic():
+                record = EmailOutboxService.create_request(
+                    email_type=EmailOutboxType.NOTIFICATION,
+                    payload=payload,
+                    scheduled_at=timezone.now(),
+                )
+
+            # THEN
+            persisted_record = EmailOutbox.objects.get(pk=record.pk)
+
+            self.assertEqual(persisted_record.status, Status.PENDING)
+            self.assertEqual(
+                decrypt_payload(persisted_record.payload),
+                payload,
+            )
+
+        self.assertEqual(EmailOutbox.objects.count(), 1)
+
+    def test_create_request_rolls_back_with_caller_transaction(self):
+        """
+        Verify that successful outbox creation is rolled back
+        when the caller's transaction subsequently fails.
+        """
+
+        # GIVEN
+        payload = {
+            "schema_version": 1,
+            "template": "security_alert",
+            "context": {
+                "event": "password_changed",
+            },
+        }
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+
+            # WHEN
+            with self.assertRaisesMessage(
+                RuntimeError,
+                "Simulated business transaction failure.",
+            ):
+                with transaction.atomic():
+
+                    record = EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.NOTIFICATION,
+                        payload=payload,
+                        scheduled_at=timezone.now(),
+                    )
+
+                    self.assertTrue(
+                        EmailOutbox.objects.filter(pk=record.pk).exists()
+                    )
+
+                    raise RuntimeError(
+                        "Simulated business transaction failure."
+                    )
+
+        # THEN
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=record.pk).exists()
+        )
+        self.assertEqual(EmailOutbox.objects.count(), 0)
+
+    def test_validation_failure_rolls_back_caller_transaction(self):
+        """
+        Verify that a subsequent payload validation failure
+        rolls back previously created requests in the same
+        caller-owned transaction.
+        """
+
+        # GIVEN
+        valid_payload = {
+            "schema_version": 1,
+            "template": "security_alert",
+            "context": {
+                "event": "password_changed",
+            },
+        }
+
+        invalid_payload = {
+            "schema_version": 1,
+            "template": "security_alert",
+            "context": {
+                "event": "account_locked",
+            },
+        }
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+
+            # WHEN
+            with self.assertRaises(UnsupportedSecurityEvent):
+                with transaction.atomic():
+
+                    record = EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.NOTIFICATION,
+                        payload=valid_payload,
+                        scheduled_at=timezone.now(),
+                    )
+
+                    self.assertTrue(
+                        EmailOutbox.objects.filter(pk=record.pk).exists()
+                    )
+
+                    EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.NOTIFICATION,
+                        payload=invalid_payload,
+                        scheduled_at=timezone.now(),
+                    )
+
+        # THEN
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=record.pk).exists()
+        )
+        self.assertEqual(EmailOutbox.objects.count(), 0)
+
+    def test_encryption_failure_rolls_back_caller_transaction(self):
+        """
+        Verify that a subsequent encryption configuration failure
+        rolls back previously created requests in the same
+        caller-owned transaction.
+        """
+
+        # GIVEN
+        payload = {
+            "schema_version": 1,
+            "template": "security_alert",
+            "context": {
+                "event": "password_changed",
+            },
+        }
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+
+            # WHEN
+            with self.assertRaises(MissingEmailOutboxFernetKey):
+                with transaction.atomic():
+
+                    record = EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.NOTIFICATION,
+                        payload=payload,
+                        scheduled_at=timezone.now(),
+                    )
+
+                    self.assertTrue(
+                        EmailOutbox.objects.filter(pk=record.pk).exists()
+                    )
+
+                    with override_settings(
+                        EMAIL_OUTBOX_FERNET_KEY=None,
+                    ):
+                        EmailOutboxService.create_request(
+                            email_type=EmailOutboxType.NOTIFICATION,
+                            payload=payload,
+                            scheduled_at=timezone.now(),
+                        )
+
+        # THEN
+        self.assertFalse(
+            EmailOutbox.objects.filter(pk=record.pk).exists()
+        )
+        self.assertEqual(EmailOutbox.objects.count(), 0)
+
+
+class EmailOutboxServiceVerificationTests(TestCase):
+    """
+    Tests for verification-related email outbox requests
+    and their associated business rules.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            email="outbox-verification-test@example.com",
+            username="outbox_verification_test",
+            password="TestPassword123!",
+        )
+
+        cls.verification = Verification.objects.create(
+            user=cls.user,
+            verification_code="123456",
+            description="Automated email outbox service test",
+            expiry_date=timezone.now() + timedelta(minutes=15),
+            verification_type=(
+                Verification.VerificationType.EMAIL_VERIFICATION
+            ),
+            status=Verification.Status.PENDING,
+        )
+
+    def test_create_request_with_valid_email_verification(self):
+        """
+        Verify that an encrypted email verification request
+        can be created with the correct Verification relationship.
+        """
+
+        # GIVEN
+        payload = {
+            "schema_version": 1,
+            "template": "verify_email",
+            "context": {
+                "verification_url": (
+                    "https://localhost/verify-registration-code/"
+                    "?code=123456"
+                ),
+            },
+        }
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # WHEN
+            result = EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=payload,
+                scheduled_at=timezone.now(),
+                priority=EmailOutboxPriority.CRITICAL,
+                verification=self.verification,
+            )
+
+            # THEN
+            record = EmailOutbox.objects.get(pk=result.pk)
+
+            self.assertEqual(
+                record.verification_id,
+                self.verification.pk,
+            )
+            self.assertEqual(
+                record.email_type,
+                EmailOutboxType.EMAIL_VERIFICATION,
+            )
+            self.assertEqual(
+                record.priority,
+                EmailOutboxPriority.CRITICAL,
+            )
+            self.assertEqual(record.status, Status.PENDING)
+            self.assertEqual(
+                decrypt_payload(record.payload),
+                payload,
+            )
+
+        self.assertEqual(EmailOutbox.objects.count(), 1)
+        self.assertEqual(Verification.objects.count(), 1)
