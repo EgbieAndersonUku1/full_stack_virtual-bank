@@ -5,18 +5,22 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from django.db import transaction
 from django.contrib.auth import get_user_model
+from django.db.utils import IntegrityError
 
 from authentication.models import Verification
 from email_outbox.models import (
     EmailOutbox,
     EmailOutboxPriority,
+    EmailOutboxSupersededReason,
     EmailOutboxType,
     Status,
 )
 from email_outbox.payload_codec import decrypt_payload
+from email_outbox.payload_schema import EmailTypesSchemaName
 from email_outbox.services.email_outbox_service import EmailOutboxService
 from utils.custom_errors import MissingEmailOutboxFernetKey, UnsupportedSecurityEvent
 from utils.security.encryption import Encryption
+from utils.custom_errors import InvalidEmailOutBoxPayload
 
 
 User = get_user_model()
@@ -26,7 +30,6 @@ class EmailOutboxServiceTests(TestCase):
     """
     Tests for transactional email outbox service operations.
     """
-
     def test_create_request_persists_encrypted_pending_record(self):
         """
         Verify that a valid payload is encrypted and persisted
@@ -593,6 +596,70 @@ class EmailOutboxServiceVerificationTests(TestCase):
     Tests for verification-related email outbox requests
     and their associated business rules.
     """
+    def _create_verification(self) -> Verification:
+        user = User.objects.create_user(
+            email="transaction-test@example.com",
+            username="transaction_test",
+            password="TestPassword123!",
+        )
+
+        return Verification.objects.create(
+            user=user,
+            verification_code="123456",
+            description="Automated business transaction test",
+            expiry_date=timezone.now() + timedelta(minutes=15),
+            verification_type=(
+                Verification.VerificationType.EMAIL_VERIFICATION
+            ),
+            status=Verification.Status.PENDING,
+        )
+
+    @staticmethod
+    def _verification_payload(code: str) -> dict:
+        return {
+            "schema_version": 1,
+            "template": "verify_email",
+            "context": {
+                "verification_url": (
+                    "https://localhost/verify-registration-code/"
+                    f"?code={code}"
+                ),
+            },
+        }
+
+    @staticmethod
+    def _valid_password_reset_payload() -> dict:
+        return {
+            "schema_version": 1,
+            "template": "reset_password",
+            "context": {
+                "reset_url": (
+                    "https://localhost/password/reset_password/"
+                    "outbox_verification_test/example-token/"
+                ),
+            },
+        }
+
+    @staticmethod
+    def _valid_verification_payload() -> dict:
+        return {
+            "schema_version": 1,
+            "template": "verify_email",
+            "context": {
+                "verification_url": (
+                    "https://localhost/verify-registration-code/"
+                    "?code=123456"
+                ),
+            },
+        }
+
+    def _create_email_verification_request(self) -> EmailOutbox:
+        return EmailOutboxService.create_request(
+            email_type=EmailOutboxType.EMAIL_VERIFICATION,
+            payload=self._valid_verification_payload(),
+            scheduled_at=timezone.now(),
+            verification=self.verification,
+        )
 
     @classmethod
     def setUpTestData(cls):
@@ -620,16 +687,7 @@ class EmailOutboxServiceVerificationTests(TestCase):
         """
 
         # GIVEN
-        payload = {
-            "schema_version": 1,
-            "template": "verify_email",
-            "context": {
-                "verification_url": (
-                    "https://localhost/verify-registration-code/"
-                    "?code=123456"
-                ),
-            },
-        }
+        payload = self._valid_verification_payload()
 
         with override_settings(
             EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
@@ -669,3 +727,548 @@ class EmailOutboxServiceVerificationTests(TestCase):
 
         self.assertEqual(EmailOutbox.objects.count(), 1)
         self.assertEqual(Verification.objects.count(), 1)
+
+    def test_email_verification_request_requires_verification(self):
+        """
+        Verify that an email verification request cannot be
+        created without its required Verification relationship.
+        """
+
+        # GIVEN
+        payload = self._valid_verification_payload()
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+        ):
+
+            with self.assertRaisesMessage(
+                ValueError,
+                "A verification record is required for this email type."
+            ):
+                # WHEN no verification is added when email_type = Email Verification
+                EmailOutboxService.create_request(
+                    email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                    payload=payload,
+                    scheduled_at=timezone.now(),
+                    priority=EmailOutboxPriority.CRITICAL,
+                )
+
+            self.assertEqual(EmailOutbox.objects.count(), 0)
+
+    def test_notification_request_rejects_verification_relationship(self):
+        """
+        Verify that a notification cannot reference
+        an authentication verification record.
+
+        In short it reject notification outbox requests
+        that include a verification record.
+
+        """
+        # GIVEN
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "Notification requests must not reference a verification.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.NOTIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=self.verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_rejects_mismatched_verification_type(self):
+        """
+        Verify that an email verification request cannot reference
+        a password reset verification record.
+        """
+
+        # GIVEN
+        password_verification = Verification.objects.create(
+            user=self.user,
+            verification_code="654321",
+            description="Automated password reset verification test",
+            expiry_date=timezone.now() + timedelta(minutes=15),
+            verification_type=Verification.VerificationType.PASSWORD_RESET,
+            status=Verification.Status.PENDING,
+        )
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "Verification type does not match the email outbox type.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=password_verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_rejects_invalid_verification_object(self):
+        """
+        Verify that the service rejects objects that are not
+        instances of the Verification model.
+        """
+
+        # GIVEN
+        invalid_objects = [
+            self.user,
+            self.verification.pk,
+            "verification",
+        ]
+
+        # WHEN and invalid verification object
+        with self.assertRaisesMessage(
+            TypeError,
+            "Verification must be an instance of Verification.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=invalid_objects,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_rejects_unsaved_verification(self):
+        """
+        Verify that a verification record must be persisted
+        before it can be associated with an outbox request.
+        """
+
+        # GIVEN
+        unsaved_verification = Verification(
+            user=self.user,
+            verification_code="654321",
+            description="Unsaved verification test",
+            expiry_date=timezone.now() + timedelta(minutes=15),
+            verification_type=(
+                Verification.VerificationType.EMAIL_VERIFICATION
+            ),
+            status=Verification.Status.PENDING,
+        )
+
+        # WHEN and invalid verification object
+        with self.assertRaisesMessage(
+            ValueError,
+            "Verification must be saved before creating an outbox request.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=unsaved_verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_rejects_deleted_verification(self):
+        """
+        Verify that a previously loaded verification object
+        cannot be used after its database record is deleted.
+        """
+
+        # GIVEN
+        verification = self.verification
+
+        Verification.objects.filter(
+            pk=verification.pk
+        ).delete()
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "Verification record does not exist.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_validates_current_database_verification_type(self):
+        """
+        Verify that relationship validation uses the current
+        database state rather than a stale Python object.
+        """
+
+        # GIVEN
+        verification = self.verification
+
+        Verification.objects.filter(
+            pk=verification.pk
+        ).update(
+            verification_type=Verification.VerificationType.PASSWORD_RESET
+        )
+
+        self.assertEqual(
+            verification.verification_type,
+            Verification.VerificationType.EMAIL_VERIFICATION,
+        )
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "Verification type does not match the email outbox type.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                payload=self._valid_verification_payload(),
+                scheduled_at=timezone.now(),
+                verification=verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_with_valid_password_reset_verification(self):
+        """
+        Verify that a password reset request can be created
+        with the correct Verification relationship.
+        """
+
+        # GIVEN
+        verification = Verification.objects.create(
+            user=self.user,
+            verification_code="654321",
+            description="Automated password reset service test",
+            expiry_date=timezone.now() + timedelta(minutes=15),
+            verification_type=Verification.VerificationType.PASSWORD_RESET,
+            status=Verification.Status.PENDING,
+        )
+
+        payload = self._valid_password_reset_payload()
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # WHEN
+            result = EmailOutboxService.create_request(
+                email_type=EmailOutboxType.PASSWORD_RESET,
+                payload=payload,
+                scheduled_at=timezone.now(),
+                priority=EmailOutboxPriority.CRITICAL,
+                verification=verification,
+            )
+
+            # THEN
+            record = EmailOutbox.objects.get(pk=result.pk)
+
+            self.assertEqual(record.verification_id, verification.pk)
+            self.assertEqual(
+                record.email_type,
+                EmailOutboxType.PASSWORD_RESET,
+            )
+            self.assertEqual(record.status, Status.PENDING)
+            self.assertEqual(record.payload_version, 1)
+            self.assertEqual(decrypt_payload(record.payload), payload)
+
+        self.assertEqual(EmailOutbox.objects.count(), 1)
+
+    def test_password_reset_request_requires_verification(self):
+        """
+        Verify that password reset requests require a
+        Verification relationship.
+        """
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "A verification record is required for this email type.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.PASSWORD_RESET,
+                payload=self._valid_password_reset_payload(),
+                scheduled_at=timezone.now(),
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_password_reset_request_rejects_email_verification(self):
+        """
+        Verify that a password reset request cannot reference
+        an email registration verification record.
+        """
+
+        # WHEN
+        with self.assertRaisesMessage(
+            ValueError,
+            "Verification type does not match the email outbox type.",
+        ):
+            EmailOutboxService.create_request(
+                email_type=EmailOutboxType.PASSWORD_RESET,
+                payload=self._valid_password_reset_payload(),
+                scheduled_at=timezone.now(),
+                verification=self.verification,
+            )
+
+        # THEN
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_create_request_rejects_existing_pending_request(self):
+        """
+        Verify that a second active request cannot be created
+        for the same verification record.
+        """
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # GIVEN
+            first = self._create_email_verification_request()
+            original_payload = first.payload
+
+            # WHEN
+            with self.assertRaisesMessage(
+                ValueError,
+                "An active outbox request already exists for this verification.",
+            ):
+                self._create_email_verification_request()
+
+        # THEN
+        first.refresh_from_db()
+
+        self.assertEqual(EmailOutbox.objects.count(), 1)
+        self.assertEqual(first.status, Status.PENDING)
+        self.assertEqual(first.payload, original_payload)
+
+    def test_create_request_rejects_existing_processing_request(self):
+        """
+        Verify that a new request cannot be created while an
+        existing request for the same verification is processing.
+        """
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # GIVEN
+            first = self._create_email_verification_request()
+            original_payload = first.payload
+            now = timezone.now()
+            worker_id = uuid4()
+
+            EmailOutbox.objects.filter(pk=first.pk).update(
+                status=Status.PROCESSING,
+                claim_version=1,
+                processing_worker_id=worker_id,
+                processing_started_at=now,
+                processing_lease_expires_at=now + timedelta(minutes=2),
+                processing_deadline_at=now + timedelta(minutes=5),
+            )
+
+            # WHEN
+            with self.assertRaisesMessage(
+                ValueError,
+                "An active outbox request already exists for this verification.",
+            ):
+                self._create_email_verification_request()
+
+        # THEN
+        first.refresh_from_db()
+
+        self.assertEqual(EmailOutbox.objects.count(), 1)
+        self.assertEqual(first.status, Status.PROCESSING)
+        self.assertEqual(first.payload, original_payload)
+        self.assertEqual(first.claim_version, 1)
+        self.assertEqual(first.processing_worker_id, worker_id)
+
+    def test_create_request_allows_historical_superseded_request(self):
+        """
+        Verify that a historical superseded request does not
+        prevent creation of a new active request.
+        """
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # GIVEN
+            first = self._create_email_verification_request()
+
+            EmailOutbox.objects.filter(pk=first.pk).update(
+                status=Status.SUPERSEDED,
+                payload="",
+                superseded_at=timezone.now(),
+                superseded_reason=EmailOutboxSupersededReason.CANCELLED,
+            )
+
+            # WHEN
+            second = self._create_email_verification_request()
+
+        # THEN
+        first.refresh_from_db()
+        second.refresh_from_db()
+
+        self.assertEqual(EmailOutbox.objects.count(), 2)
+        self.assertEqual(first.status, Status.SUPERSEDED)
+        self.assertEqual(first.payload, "")
+        self.assertEqual(second.status, Status.PENDING)
+
+        self.assertNotEqual(first.pk, second.pk)
+        self.assertNotEqual(
+            first.idempotency_key,
+            second.idempotency_key,
+        )
+
+        self.assertEqual(first.verification_id, self.verification.pk)
+        self.assertEqual(second.verification_id, self.verification.pk)
+
+    def test_verification_update_and_outbox_creation_commit_together(self):
+        """
+        Verify that a verification code change and its associated
+        outbox request are committed within the same transaction.
+        """
+        # GIVEN
+        verification = self._create_verification()
+        new_code = "654321"
+        new_expiry = timezone.now() + timedelta(minutes=30)
+        payload = self._verification_payload(new_code)
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # WHEN
+            with transaction.atomic():
+                locked_veriication = Verification.get_locked_verification(verification.pk)
+                locked_veriication.verification_code = new_code
+                locked_veriication.expiry_date = new_expiry
+                locked_veriication.save()
+
+                record = EmailOutboxService.create_request(
+                    email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                    payload=payload,
+                    scheduled_at=timezone.now(),
+                    verification=locked_veriication
+                )
+
+
+            verification.refresh_from_db()
+            record.refresh_from_db()
+
+            self.assertEqual(verification.verification_code, new_code)
+            self.assertEqual(verification.expiry_date, new_expiry)
+            self.assertEqual(record.verification_id, verification.pk)
+            self.assertEqual(record.status, Status.PENDING)
+
+    def test_verification_creation_rolls_back_when_outbox_payload_is_invalid(self):
+        """
+        Verify that creating a verification record is rolled back when its
+        associated outbox request fails payload validation.
+        """
+
+        self.assertEqual(Verification.objects.count(), 1)
+        self.assertFalse(EmailOutbox.objects.exists())
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=Encryption.generate_key(),
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+            with self.assertRaisesMessage(
+                InvalidEmailOutBoxPayload,
+                "Email payload must contain exactly schema_version, template, and context."
+            ):
+                with transaction.atomic():
+                    verification = self._create_verification()
+
+                    EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                        payload={},
+                        scheduled_at=timezone.now(),
+                        verification=verification,
+                )
+
+        self.assertEqual(Verification.objects.count(), 1)
+        self.assertFalse(EmailOutbox.objects.exists())
+
+    def test_verification_update_rolls_back_when_encryption_fails(self):
+        """
+        Verify that a verification code rotation is rolled back
+        when its associated outbox request cannot be encrypted.
+        """
+
+        # GIVEN
+        verification = self._create_verification()
+        original_code = verification.verification_code
+        original_expiry = verification.expiry_date
+
+        new_code = "654321"
+        new_expiry = timezone.now() + timedelta(minutes=30)
+
+        with override_settings(
+            EMAIL_OUTBOX_FERNET_KEY=None,
+            EMAIL_OUTBOX_OLD_FERNET_KEYS=[],
+            EMAIL_OUTBOX_ALLOWED_URL_HOSTS={"localhost"},
+        ):
+
+            # WHEN
+            with self.assertRaises(MissingEmailOutboxFernetKey):
+                with transaction.atomic():
+
+                    locked_verification = (
+                        Verification.objects
+                        .select_for_update()
+                        .get(pk=verification.pk)
+                    )
+
+                    locked_verification.verification_code = new_code
+                    locked_verification.expiry_date = new_expiry
+
+                    locked_verification.save(
+                        update_fields=[
+                            "verification_code",
+                            "expiry_date",
+                            "last_updated",
+                        ]
+                    )
+
+                    EmailOutboxService.create_request(
+                        email_type=EmailOutboxType.EMAIL_VERIFICATION,
+                        payload=self._verification_payload(new_code),
+                        scheduled_at=timezone.now(),
+                        verification=locked_verification,
+                    )
+
+        # THEN
+        verification.refresh_from_db()
+
+        self.assertEqual(
+            verification.verification_code,
+            original_code,
+        )
+        self.assertEqual(
+            verification.expiry_date,
+            original_expiry,
+        )
+        self.assertFalse(EmailOutbox.objects.exists())

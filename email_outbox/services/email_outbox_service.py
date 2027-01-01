@@ -18,12 +18,17 @@ from email_outbox.payload_schema import EmailTypesSchemaName
 EMAIL_TYPE_SCHEMA_MAP = {
     EmailOutboxType.NOTIFICATION: EmailTypesSchemaName.NOTIFICATION,
     EmailOutboxType.EMAIL_VERIFICATION: EmailTypesSchemaName.EMAIL_VERIFICATION,
+    EmailOutboxType.PASSWORD_RESET: EmailTypesSchemaName.PASSWORD_RESET,
 }
 
 EMAIL_TYPE_VERIFICATION_MAP = {
     EmailOutboxType.EMAIL_VERIFICATION: (
         Verification.VerificationType.EMAIL_VERIFICATION
     ),
+
+    EmailOutboxType.PASSWORD_RESET: (
+        Verification.VerificationType.PASSWORD_RESET
+    )
 }
 
 class EmailOutboxService:
@@ -67,11 +72,8 @@ class EmailOutboxService:
             )
 
         try:
-            locked_verification = (
-                Verification.objects
-                .select_for_update()
-                .get(pk=verification.pk)
-            )
+
+            locked_verification = Verification.get_locked_verification(verification.pk)
         except Verification.DoesNotExist:
             raise ValueError(
                 "Verification record does not exist."
@@ -124,6 +126,32 @@ class EmailOutboxService:
                 "scheduled_at must be a timezone-aware datetime."
             )
 
+    @staticmethod
+    def _validate_no_active_request(verification: Verification | None) -> None:
+        """
+        Ensure that no active email outbox request already
+        exists for the supplied verification record.
+
+        Must be called inside a transaction after acquiring
+        the verification row lock.
+        """
+
+        if verification is None:
+            return
+
+        active_request_exists = EmailOutbox.objects.filter(
+            verification_id=verification.pk,
+            status__in=[
+                Status.PENDING,
+                Status.PROCESSING,
+            ],
+        ).exists()
+
+        if active_request_exists:
+            raise ValueError(
+                "An active outbox request already exists for this verification."
+            )
+
     @classmethod
     def create_request(
         cls,
@@ -149,6 +177,8 @@ class EmailOutboxService:
         cls._validate_scheduled_at(scheduled_at)
         locked_verification = cls._resolve_verification(email_type, verification)
 
+        cls._validate_no_active_request(locked_verification)
+
         encrypted_payload = encrypt_payload(
             email_type=schema_email_type,
             payload=payload,
@@ -164,4 +194,4 @@ class EmailOutboxService:
                 payload_version=payload["schema_version"],
                 status=Status.PENDING,
                 scheduled_at=scheduled_at,
-        )
+            )
