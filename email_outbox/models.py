@@ -382,3 +382,5 @@ class EmailOutbox(models.Model):
 
     def __str__(self):
         return f"{self.email_type} - " f"{self.status} ({self.pk})"
+
+  

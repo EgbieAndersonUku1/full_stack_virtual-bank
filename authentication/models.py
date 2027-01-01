@@ -254,6 +254,28 @@ class Verification(models.Model):
         return f"Verification for {self.user}"
 
     @classmethod
+    def get_locked_verification(cls, verification_id: int) -> Verification:
+        """Fetches a Verification record and acquires a row-level database lock.
+
+        Must be called within an active ``transaction.atomic()`` block to hold
+        the lock until the transaction commits or rolls back.
+
+        Args:
+            verification_id: The primary key of the Verification record to lock.
+
+        Returns:
+            The locked ``Verification`` model instance.
+
+        Raises:
+            ValueError: If no ``Verification`` record exists with the given ID.
+        """
+        try:
+            query = cls._get_base_queryset(for_update=True)
+            return query.get(pk=verification_id)
+        except Verification.DoesNotExist:
+            raise ValueError("Verification record does not exist.") from None
+
+    @classmethod
     def get_by_user_and_type(
         cls,
         user: User,
